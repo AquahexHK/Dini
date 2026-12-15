@@ -15,6 +15,8 @@ from player import (
     RepeatMode,
     SearchResult,
     Track,
+    fetch_playlist,
+    is_playlist_url,
     is_url,
     resolve_stream,
     search_youtube,
@@ -137,6 +139,10 @@ class Music(commands.Cog):
     async def _start_playback(self, player: MusicPlayer, track: Track) -> None:
         """Enqueue a track and kick off playback if idle."""
         player.enqueue(track)
+        await self._kick_if_idle(player)
+
+    async def _kick_if_idle(self, player: MusicPlayer) -> None:
+        """Start playback if connected and idle (queue may already be filled)."""
         if not (player.voice and player.voice.is_connected()):
             return
         if player.voice.is_playing() or player.voice.is_paused():
@@ -145,8 +151,8 @@ class Music(commands.Cog):
 
     # -- /play --
 
-    @app_commands.command(name="play", description="Play a YouTube link or search query")
-    @app_commands.describe(query="YouTube URL or search terms")
+    @app_commands.command(name="play", description="Play a YouTube link, playlist, or search query")
+    @app_commands.describe(query="YouTube URL, playlist URL, or search terms")
     async def play(self, interaction: discord.Interaction, query: str) -> None:
         await interaction.response.defer()
 
@@ -160,8 +166,44 @@ class Music(commands.Cog):
 
         if is_url(query):
             url = query.strip()
+            loop = asyncio.get_running_loop()
+            if is_playlist_url(url):
+                try:
+                    pl_title, entries = await loop.run_in_executor(
+                        None, fetch_playlist, url
+                    )
+                except Exception as exc:
+                    log.warning("Playlist fetch failed for %s: %r", url, exc)
+                    await interaction.followup.send(
+                        "❌ Couldn't load that playlist. Is it public?",
+                        ephemeral=True,
+                    )
+                    return
+                if not entries:
+                    await interaction.followup.send(
+                        "📭 That playlist is empty (or private).", ephemeral=True
+                    )
+                    return
+                tracks = [
+                    Track(
+                        title=e.title,
+                        url=e.url,
+                        duration=e.duration,
+                        requester=interaction.user,
+                        thumbnail=e.thumbnail,
+                        channel=e.channel,
+                    )
+                    for e in entries
+                ]
+                for t in tracks:
+                    player.enqueue(t)
+                await self._kick_if_idle(player)
+                await interaction.followup.send(
+                    f"📜 Queued playlist **{pl_title}** — {len(tracks)} track(s)."
+                )
+                return
             try:
-                info = await asyncio.get_running_loop().run_in_executor(
+                info = await loop.run_in_executor(
                     None, resolve_stream, url
                 )
             except Exception as exc:

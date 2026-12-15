@@ -13,4 +13,4 @@ web_panel_enabled: true
 #                    unless WEB_TOKEN is set.
 #   false: no token login — the panel is secured by Discord account linking
 #          only, so keep WEB_HOST local unless you trust your network.
-web_token_auth: true
+web_token_auth: false

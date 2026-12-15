@@ -8,6 +8,7 @@ import re
 from collections import deque
 from dataclasses import dataclass
 from enum import Enum
+from urllib.parse import parse_qs, urlsplit
 
 import discord
 import yt_dlp
@@ -67,6 +68,56 @@ class SearchResult:
 
 def is_url(query: str) -> bool:
     return bool(URL_RE.match(query.strip()))
+
+
+def is_playlist_url(url: str) -> bool:
+    """True for YouTube playlist links (youtube.com/playlist?list=... etc).
+
+    ``watch?v=...&list=...`` deliberately stays a *single* video — that's
+    how users normally share one track from inside a playlist, and queueing
+    the whole thing would surprise them.
+    """
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
+        return False
+    qs = parse_qs(parts.query)
+    if "list" not in qs:
+        return False
+    if "/playlist" in parts.path:
+        return True
+    # watch?v=...&list=... -> single video, not a playlist
+    return not (qs.get("v") or "watch" in parts.path)
+
+
+def fetch_playlist(url: str) -> tuple[str, list[SearchResult]]:
+    """Expand a playlist URL into (playlist title, entries).
+
+    Uses flat extraction: only per-video metadata is fetched (no stream
+    resolution), so this stays quick even for huge playlists. Each entry is
+    re-resolved for streaming when its turn comes up, same as /search picks.
+    """
+    opts = dict(YDL_OPTS, noplaylist=False, extract_flat=True)
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False) or {}
+    title = info.get("title") or "Playlist"
+    entries = []
+    for e in info.get("entries") or []:
+        if not isinstance(e, dict):
+            continue
+        eurl = e.get("webpage_url") or e.get("url") or ""
+        if not eurl:
+            continue
+        entries.append(
+            SearchResult(
+                title=e.get("title") or "Unknown",
+                url=eurl,
+                duration=e.get("duration"),
+                channel=e.get("channel") or e.get("uploader"),
+                thumbnail=e.get("thumbnail"),
+            )
+        )
+    return title, entries
 
 
 # -- yt-dlp (blocking) helpers, run via executor --
@@ -176,6 +227,18 @@ class MusicPlayer:
         self.queue.clear()
         self._prefetched.clear()
         return n
+
+    def remove(self, track_url: str) -> Track | None:
+        """Remove the FIRST queued track whose URL matches. Returns it or None."""
+        for i, t in enumerate(self.queue):
+            if t.url == track_url:
+                del self.queue[i]
+                # Drop the resolved-stream cache only when nothing queued
+                # needs it anymore (the same URL may be queued twice).
+                if not any(x.url == track_url for x in self.queue):
+                    self._prefetched.pop(track_url, None)
+                return t
+        return None
 
     def _peek(self) -> Track | None:
         """Front of the queue without consuming it."""

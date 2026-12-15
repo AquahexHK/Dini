@@ -25,6 +25,8 @@ from player import (
     MusicPlayer,
     RepeatMode,
     Track,
+    fetch_playlist,
+    is_playlist_url,
     is_url,
     resolve_stream,
     search_youtube,
@@ -443,7 +445,7 @@ input[type=color]{width:48px;height:40px;padding:3px;border:1px solid var(--md-o
 <section class="card">
 <h2>Search &amp; add</h2>
 <div class="row">
-<input type="text" id="q" placeholder="Search YouTube or paste a URL" style="flex:1;min-width:220px">
+<input type="text" id="q" placeholder="Search YouTube or paste a video/playlist URL" style="flex:1;min-width:220px">
 <button id="btn-search" class="primary">Search</button>
 <button id="btn-addurl">Add URL</button>
 </div>
@@ -697,6 +699,11 @@ $('#results').addEventListener('click',async e=>{
 $('#btn-clearq').addEventListener('click',async()=>{
   if (!confirm('Clear the whole queue?')) return;
   await act('/api/clear');
+});
+$('#queuebox').addEventListener('click',async e=>{
+  const btn=e.target.closest('button[data-rm]'); if(!btn)return;
+  btn.disabled=true;
+  await act('/api/remove',{url:btn.dataset.rm});
 });
 $('#btn-join').addEventListener('click',async()=>{
   const ch=$('#vchan').value;
@@ -1189,6 +1196,21 @@ async def clear_queue(request: web.Request) -> web.Response:
     return web.json_response({"toast": f"🧹 Cleared {cleared} track(s)"})
 
 
+async def remove_track(request: web.Request) -> web.Response:
+    """Remove one queued track (the queue row's ✕ button)."""
+    body = await _json_body(request)
+    url = str(body.get("url") or "").strip()
+    if not url:
+        return _json_error("Missing url.")
+    player, err = await _get_player(request, body)
+    if err:
+        return err
+    track = player.remove(url)
+    if track is None:
+        return _json_error("That track is no longer in the queue.", 404)
+    return web.json_response({"toast": f"🗑️ Removed **{track.title}**"})
+
+
 # ---------------------------------------------------------------------------
 # routes: search & add
 # ---------------------------------------------------------------------------
@@ -1269,32 +1291,63 @@ async def add(request: web.Request) -> web.Response:
             # No explicit pick: rejoin the last channel this player used.
             target = player.voice_channel
 
-    try:
-        info = await loop.run_in_executor(None, resolve_stream, url)
-    except Exception as exc:
-        log.warning("Web add failed: %r", exc)
-        return _json_error("Could not resolve that URL.", 502)
+    # Resolve the URL into a list of tracks (a playlist URL expands into
+    # all its videos; everything else is a single track).
+    if is_playlist_url(url):
+        try:
+            pl_title, entries = await loop.run_in_executor(
+                None, fetch_playlist, url
+            )
+        except Exception as exc:
+            log.warning("Web playlist fetch failed for %s: %r", url, exc)
+            return _json_error("Could not load that playlist.", 502)
+        if not entries:
+            return _json_error("That playlist is empty or private.", 502)
+        tracks = [
+            Track(
+                title=e.title,
+                url=e.url,
+                duration=e.duration,
+                requester=None,
+                thumbnail=e.thumbnail,
+                channel=e.channel,
+            )
+            for e in entries
+        ]
+        verb = "Queued playlist"
+        label = f"{pl_title} ({len(tracks)} track{'s' if len(tracks) != 1 else ''})"
+    else:
+        try:
+            info = await loop.run_in_executor(None, resolve_stream, url)
+        except Exception as exc:
+            log.warning("Web add failed: %r", exc)
+            return _json_error("Could not resolve that URL.", 502)
+        tracks = [
+            Track(
+                title=info.get("title") or "Unknown title",
+                url=info.get("webpage_url") or url,
+                duration=info.get("duration"),
+                requester=None,
+                thumbnail=info.get("thumbnail"),
+                channel=info.get("channel") or info.get("uploader"),
+            )
+        ]
+        verb = "Added"
+        label = tracks[0].title
 
     if player is None:
         player = MusicPlayer(bot, guild)
         cog._players[guild.id] = player
 
-    track = Track(
-        title=info.get("title") or "Unknown title",
-        url=info.get("webpage_url") or url,
-        duration=info.get("duration"),
-        requester=None,
-        thumbnail=info.get("thumbnail"),
-        channel=info.get("channel") or info.get("uploader"),
-    )
-    player.enqueue(track)
+    for track in tracks:
+        player.enqueue(track)
 
     voice = player.voice
     if voice and voice.is_connected():
         # Already in voice: just queue it (and kick off if idle).
         if not (voice.is_playing() or voice.is_paused()):
             await player.play_next()
-        return web.json_response({"toast": f"➕ Added **{track.title}** to the queue"})
+        return web.json_response({"toast": f"➕ {verb} **{label}** to the queue"})
 
     if target is not None:
         try:
@@ -1302,18 +1355,18 @@ async def add(request: web.Request) -> web.Response:
         except discord.ClientException as exc:
             log.warning("Web add: connect to #%s failed: %r", target.name, exc)
             return _json_error(
-                f"Added **{track.title}** to the queue, but couldn't connect to "
+                f"{verb} **{label}** to the queue, but couldn't connect to "
                 f"**#{target.name}**: {exc}",
                 500,
             )
         await player.play_next()
         return web.json_response(
-            {"toast": f"▶ Added **{track.title}** — playing in **#{target.name}**"}
+            {"toast": f"▶ {verb} **{label}** — playing in **#{target.name}**"}
         )
 
     return web.json_response({
         "toast": (
-            f"➕ Added **{track.title}** to the queue"
+            f"➕ {verb} **{label}** to the queue"
             " — it will start when you Join a voice channel"
         )
     })
@@ -1637,6 +1690,7 @@ def build_app(
     app.router.add_post("/api/volume", set_volume)
     app.router.add_post("/api/repeat", set_repeat)
     app.router.add_post("/api/clear", clear_queue)
+    app.router.add_post("/api/remove", remove_track)
     app.router.add_post("/api/search", search)
     app.router.add_post("/api/add", add)
     app.router.add_get("/api/voice/channels", voice_channels)
