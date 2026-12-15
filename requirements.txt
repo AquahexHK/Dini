@@ -1,0 +1,11 @@
+discord.py>=2.4.0
+# davey 0.2.x breaks voice with discord.py 2.7.x: it requires explicit
+# prepare/execute DAVE key transitions that discord.py never calls, so the
+# bot shows as "speaking" but listeners hear nothing. Keep <0.2 until
+# Rapptz/discord.py#10548 is released, then this can be relaxed.
+davey>=0.1.7,<0.2
+aiohttp>=3.9.0
+yt-dlp>=2025.1.1
+PyNaCl>=1.5.0
+audioop-lts>=0.2.1
+python-dotenv>=1.0.0
