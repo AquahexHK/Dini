@@ -10,3 +10,5 @@ python -m venv .venv
 chmod +x start
 ./start
 ```
+
+The default port for web control panel is 8443 and it can be changed in .env
