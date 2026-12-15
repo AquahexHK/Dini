@@ -91,6 +91,9 @@ class DiniBot(commands.Bot):
             return
 
         cfg = load_config()
+        if not config_bool(cfg, "web_panel_enabled", True):
+            log.info("web_panel_enabled is off in %s — web panel disabled", CONFIG_PATH.name)
+            return
         auth_enabled = config_bool(cfg, "web_token_auth", True)
 
         host = os.getenv("WEB_HOST", "0.0.0.0")

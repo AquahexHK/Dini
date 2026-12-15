@@ -2,3 +2,5 @@
 .env
 __pycache__
 cogs/__pycache__
+bot.log
+.panel_sessions.json

@@ -1,9 +1,16 @@
 # Dini configuration
 #
-# web_token_auth — whether the web control panel requires token auth.
+# web_panel_enabled — master switch for the web control panel.
+#   true  (default): the panel starts (subject to the auth settings below).
+#   false: the panel never starts — the bot runs on Discord commands only
+#          and opens no port at all.
+web_panel_enabled: true
+#
+# web_token_auth — whether the panel requires the WEB_TOKEN login (only
+# applies when web_panel_enabled is true).
 #   true  (default): every API call must send "Authorization: Bearer <WEB_TOKEN>"
 #                    (the token from .env), and the panel refuses to start
 #                    unless WEB_TOKEN is set.
-#   false: no authentication at all — anyone who can reach the panel can
-#          control the bot. Only turn this off on a trusted network.
+#   false: no token login — the panel is secured by Discord account linking
+#          only, so keep WEB_HOST local unless you trust your network.
 web_token_auth: true
