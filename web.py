@@ -229,6 +229,7 @@ body{margin:0;background:var(--md-surface);color:var(--md-on-surface);font:400 1
 :focus-visible{outline:2px solid var(--md-primary);outline-offset:2px}
 .mut{color:var(--md-on-surface-variant)}
 .hide{display:none!important}
+[hidden]{display:none!important}
 
 /* -- top app bar -- */
 .appbar{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:12px;min-height:64px;padding:10px 20px;background:var(--md-surface)}
@@ -363,6 +364,21 @@ input[type=color]{width:48px;height:40px;padding:3px;border:1px solid var(--md-o
 .mono{font-family:ui-monospace,'Cascadia Mono','Roboto Mono',monospace;font-size:13px;color:var(--md-on-surface-variant)}
 .about{margin:0;color:var(--md-on-surface-variant);font-size:13px;line-height:20px}
 .srv{display:flex;align-items:center;gap:6px;font-size:13px;color:var(--md-on-surface-variant)}
+.srvpick{position:relative}
+.srv-btn{display:flex;align-items:center;gap:8px;height:40px;min-width:170px;max-width:230px;padding:0 10px;border:1px solid var(--md-outline);border-radius:8px;background:transparent;color:var(--md-on-surface);font:400 14px/20px var(--md-font);letter-spacing:.2px;cursor:pointer;transition:border-color .15s,box-shadow .15s}
+.srv-btn:hover{border-color:var(--md-on-surface-variant)}
+.srv-btn.open{border-color:var(--md-primary);box-shadow:inset 0 0 0 1px var(--md-primary)}
+.srv-label{flex:1;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.caret{font-size:11px;color:var(--md-on-surface-variant)}
+.gico-wrap{display:flex;flex:none}
+.gico{width:24px;height:24px;border-radius:6px;object-fit:cover;flex:none}
+.gico.ini{display:inline-flex;align-items:center;justify-content:center;background:var(--md-primary-container);color:var(--md-on-primary-container);font-size:12px;font-weight:600}
+.srv-menu{position:absolute;z-index:60;top:calc(100% + 6px);left:0;min-width:100%;width:max-content;max-width:320px;max-height:320px;overflow:auto;background:var(--md-surface-container);border:1px solid var(--md-outline);border-radius:12px;box-shadow:var(--md-e2);padding:6px}
+.srv-item{display:flex;align-items:center;gap:10px;width:100%;padding:8px 10px;border:0;border-radius:8px;background:transparent;color:var(--md-on-surface);font:400 14px/20px var(--md-font);cursor:pointer;text-align:left}
+.srv-item:hover{background:color-mix(in srgb,var(--md-on-surface) 6%,transparent)}
+.srv-item.sel{background:var(--md-secondary-container);color:var(--md-on-secondary-container)}
+.srv-item .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.srv-item .st{flex:none;font-size:12px;color:var(--md-on-surface-variant)}
 
 @media(max-width:640px){
   .appbar{padding:10px 14px}
@@ -468,7 +484,15 @@ input[type=color]{width:48px;height:40px;padding:3px;border:1px solid var(--md-o
 <section class="card">
 <h2>Voice channel</h2>
 <div class="row">
-<label class="srv" title="Pick which server the panel controls">server<select id="guild" style="max-width:190px"></select></label>
+<label class="srv" title="Pick which server the panel controls">server</label>
+<div class="srvpick" id="guildpick">
+<button type="button" id="guildbtn" class="srv-btn" aria-haspopup="listbox" aria-expanded="false">
+<span id="guild-icowrap" class="gico-wrap"></span>
+<span id="guild-label" class="srv-label">— auto —</span>
+<span class="caret" aria-hidden="true">▾</span>
+</button>
+<div id="guild-menu" class="srv-menu hide" role="listbox" aria-label="Servers"></div>
+</div>
 <select id="vchan" style="min-width:220px"></select>
 <button id="btn-join" class="primary">Join</button>
 <button id="btn-leave" class="danger">Leave</button>
@@ -532,7 +556,7 @@ input[type=color]{width:48px;height:40px;padding:3px;border:1px solid var(--md-o
 const $=s=>document.querySelector(s);
 const AUTH_REQUIRED=__AUTH_REQUIRED__;
 let TOKEN=localStorage.getItem('dini_token')||localStorage.getItem('dcmusic_token')||'';
-let POLL=null, VOL=50, REPEAT='off', GATED=false, GUILD=localStorage.getItem('dini_guild')||localStorage.getItem('dcmusic_guild')||'';
+let POLL=null, VOL=50, REPEAT='off', GATED=false, GUILDS=[], GUILD=localStorage.getItem('dini_guild')||localStorage.getItem('dcmusic_guild')||'';
 
 async function api(path, opts={}) {
   const headers=Object.assign({'Content-Type':'application/json'},opts.headers||{});
@@ -741,25 +765,59 @@ async function loadChannels() {
   } catch (e) {}
 }
 
+function gIcon(g) {
+  const ini='<span class="gico ini" hidden>'+esc(((g.name||'?').trim().charAt(0)||'?').toUpperCase())+'</span>';
+  if (!g.icon) return ini.replace(' hidden','');
+  return '<img class="gico" src="'+esc(g.icon)+'" alt="" loading="lazy"'+
+    ' onerror="this.remove();this.nextElementSibling.hidden=false">'+ini;
+}
+
+function paintGuildBtn() {
+  const cur=GUILDS.find(g=>g.id===GUILD)||null;
+  $('#guild-label').textContent=cur?cur.name+(cur.voice_channels?'':' (no VC)')+(cur.active?' ♪':''):'— auto —';
+  $('#guild-icowrap').innerHTML=cur?gIcon(cur):'<span class="gico ini">⚙</span>';
+}
+
+function markGuildSel() {
+  document.querySelectorAll('#guild-menu .srv-item').forEach(b=>b.classList.toggle('sel',b.dataset.gid===GUILD));
+}
+
+function openGuildMenu() {
+  $('#guild-menu').classList.remove('hide');
+  $('#guildbtn').classList.add('open');
+  $('#guildbtn').setAttribute('aria-expanded','true');
+}
+
+function closeGuildMenu() {
+  $('#guild-menu').classList.add('hide');
+  $('#guildbtn').classList.remove('open');
+  $('#guildbtn').setAttribute('aria-expanded','false');
+}
+
 async function loadGuilds() {
   try {
     const d=await api('/api/guilds');
-    const sel=$('#guild');
+    GUILDS=d.guilds;
+    const menu=$('#guild-menu');
     const sig=d.guilds.map(g=>g.id+(g.active?'*':'')).join(',');
-    if (sel.dataset.sig!==sig) {
-      sel.dataset.sig=sig;
-      sel.innerHTML='<option value="">— auto —</option>'+
-        d.guilds.map(g=>'<option value="'+esc(g.id)+'">'+esc(g.name)+(g.voice_channels?'':' (no VC)')+(g.active?' ♪':'')+'</option>').join('');
+    if (menu.dataset.sig!==sig) {
+      menu.dataset.sig=sig;
+      menu.innerHTML=
+        '<button type="button" class="srv-item'+(GUILD===''?' sel':'')+'" data-gid="" role="option">'+
+          '<span class="gico ini">⚙</span><span class="nm">— auto —</span></button>'+
+        d.guilds.map(g=>'<button type="button" class="srv-item'+(g.id===GUILD?' sel':'')+'" data-gid="'+esc(g.id)+'" role="option">'+
+          gIcon(g)+
+          '<span class="nm">'+esc(g.name)+(g.voice_channels?'':' (no VC)')+'</span>'+
+          (g.active?'<span class="st">♪ playing</span>':'')+'</button>').join('');
     }
-    if (GUILD && d.guilds.some(g=>g.id===GUILD)) {
-      if (sel.value!==GUILD) sel.value=GUILD;
-    } else {
+    if (!GUILD || !d.guilds.some(g=>g.id===GUILD)) {
       // Saved server is gone (or not ours to see): default to the active one
       // (sorted first), else first.
       GUILD=d.guilds.length?d.guilds[0].id:'';
-      sel.value=GUILD;
       localStorage.setItem('dini_guild',GUILD);
+      markGuildSel();
     }
+    paintGuildBtn();
   } catch (e) {}
 }
 
@@ -779,11 +837,21 @@ async function loadAccount() {
   }
 }
 
-$('#guild').addEventListener('change',e=>{
-  GUILD=e.target.value;
+$('#guildbtn').addEventListener('click',e=>{
+  e.stopPropagation();
+  if ($('#guild-menu').classList.contains('hide')) openGuildMenu(); else closeGuildMenu();
+});
+$('#guild-menu').addEventListener('click',e=>{
+  const b=e.target.closest('.srv-item'); if(!b)return;
+  closeGuildMenu();
+  if (b.dataset.gid===GUILD) return;
+  GUILD=b.dataset.gid;
   localStorage.setItem('dini_guild',GUILD);
+  markGuildSel(); paintGuildBtn();
   refresh(); loadChannels();
 });
+document.addEventListener('click',e=>{ if (!e.target.closest('#guildpick')) closeGuildMenu(); });
+document.addEventListener('keydown',e=>{ if (e.key==='Escape') closeGuildMenu(); });
 
 function startPoll() {
   clearInterval(POLL);
@@ -1059,6 +1127,7 @@ async def guilds(request: web.Request) -> web.Response:
         if not _guild_ok(request, g):
             continue
         player = cog._players.get(g.id) if cog is not None else None
+        icon = getattr(g, "icon", None)
         out.append(
             {
                 # IDs as strings: snowflakes exceed JS safe-integer range.
@@ -1066,6 +1135,8 @@ async def guilds(request: web.Request) -> web.Response:
                 "name": g.name,
                 "voice_channels": len(g.voice_channels),
                 "active": bool(player and player.is_active()),
+                # CDN icon URL (downsized for a small avatar); None if no icon.
+                "icon": icon.url.replace("size=1024", "size=64") if icon else None,
             }
         )
     # Servers with an active player first, then alphabetical.
@@ -1607,7 +1678,11 @@ async def auth_unlink(request: web.Request) -> web.Response:
 
 async def api_me(request: web.Request) -> web.Response:
     """The linked Discord user (session guaranteed by the middleware)."""
-    user = request["session"]["user"]
+    sess = request.get("session")
+    if not sess:
+        # Linking gate is off (no store): nothing is linked.
+        return web.json_response({"linked": False}, status=404)
+    user = sess["user"]
     avatar = user.get("avatar")
     avatar_url = (
         f"https://cdn.discordapp.com/avatars/{user['id']}/{avatar}.png"
