@@ -1,18 +1,25 @@
 """Self-contained web control panel for Dini.
 
 Serves a single HTML page (vanilla JS, no external assets) plus a JSON API
-that drives the Music cog's players. All API calls require a bearer token.
+that drives the Music cog's players. API calls require a bearer token unless
+``web_token_auth`` is disabled in config.yml, and a linked Discord session
+on top of that: users only ever see servers they share with the bot.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
+import secrets
+from pathlib import Path
 from typing import Optional
 
 import aiohttp
 import discord
 from aiohttp import web
+from yarl import URL
 
 from player import (
     MusicPlayer,
@@ -24,6 +31,61 @@ from player import (
 )
 
 log = logging.getLogger(__name__)
+
+# --- Discord OAuth2 account linking ---------------------------------------
+OAUTH_AUTHORIZE_URL = "https://discord.com/oauth2/authorize"
+OAUTH_TOKEN_URL = "https://discord.com/api/oauth2/token"
+DISCORD_API = "https://discord.com/api/v10"
+SESSION_COOKIE = "dini_session"
+OAUTH_STATE_COOKIE = "dini_oauth_state"
+SESSION_MAX_AGE = 30 * 24 * 3600  # linked sessions last 30 days
+SESSIONS_FILE = Path(__file__).resolve().parent / ".panel_sessions.json"
+
+
+class SessionStore:
+    """Linked Discord sessions, persisted as JSON so they survive restarts.
+
+    Maps a random session id (the browser cookie value) to the linked user's
+    profile and the guild ids they were a member of at link time.
+    """
+
+    def __init__(self, path: "str | Path" = SESSIONS_FILE) -> None:
+        self.path = Path(path)
+        self._sessions: dict = {}
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except Exception as exc:
+            log.warning("Could not read %s (%s) — starting with no sessions", self.path.name, exc)
+            return
+        if isinstance(data, dict):
+            self._sessions = {str(k): v for k, v in data.items() if isinstance(v, dict)}
+
+    def _save(self) -> None:
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        try:
+            tmp.write_text(json.dumps(self._sessions), encoding="utf-8")
+            os.chmod(tmp, 0o600)  # sessions grant panel access
+            tmp.replace(self.path)
+        except Exception as exc:
+            log.warning("Could not save %s: %r", self.path.name, exc)
+
+    def get(self, session_id: str) -> Optional[dict]:
+        return self._sessions.get(session_id)
+
+    def create(self, user: dict, guild_ids: "list[str]") -> str:
+        session_id = secrets.token_urlsafe(32)
+        self._sessions[session_id] = {"user": user, "guild_ids": [str(g) for g in guild_ids]}
+        self._save()
+        return session_id
+
+    def delete(self, session_id: str) -> None:
+        if self._sessions.pop(session_id, None) is not None:
+            self._save()
 
 HTML_PAGE = """<!doctype html>
 <html lang="en">
@@ -266,15 +328,21 @@ input[type=color]{width:48px;height:40px;padding:3px;border:1px solid var(--md-o
 #toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%) translateY(8px);max-width:min(560px,92vw);background:var(--md-inverse-surface);color:var(--md-inverse-on-surface);border-radius:8px;padding:13px 16px;font-size:14px;line-height:20px;opacity:0;pointer-events:none;transition:opacity .2s,transform .2s;box-shadow:var(--md-e2);z-index:50}
 #toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 
-/* -- login (M3 dialog) -- */
-#login{position:fixed;inset:0;background:var(--md-surface);display:flex;align-items:center;justify-content:center;z-index:100;padding:20px}
-#login form{background:var(--md-surface-container);border-radius:28px;padding:28px 24px 24px;width:min(360px,100%);display:grid;gap:14px;box-shadow:var(--md-e2)}
-#login h1{margin:0;font-size:24px;line-height:32px;font-weight:400;text-align:center}
-#login h1 .accent{color:var(--md-primary)}
-#login p{margin:0;color:var(--md-on-surface-variant);font-size:14px;text-align:center}
-#login button{width:100%}
+/* -- login & link gate (M3 dialog) -- */
+#login,#gate{position:fixed;inset:0;background:var(--md-surface);display:flex;align-items:center;justify-content:center;z-index:100;padding:20px}
+#login form,#gate form{background:var(--md-surface-container);border-radius:28px;padding:28px 24px 24px;width:min(360px,100%);display:grid;gap:14px;box-shadow:var(--md-e2)}
+#login h1,#gate h1{margin:0;font-size:24px;line-height:32px;font-weight:400;text-align:center}
+#login h1 .accent,#gate h1 .accent{color:var(--md-primary)}
+#login p,#gate p{margin:0;color:var(--md-on-surface-variant);font-size:14px;text-align:center}
+#login button,#gate button{width:100%}
 #loginerr{color:var(--md-error);font-size:12px;line-height:16px;text-align:center}
 #loginerr:empty{display:none}
+/* -- linked Discord account card -- */
+.linkrow{display:flex;align-items:center;gap:12px}
+.linkrow img{width:40px;height:40px;border-radius:50%;flex:none}
+.linkrow .who{flex:1;min-width:0}
+.linkrow .who b{display:block;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.linkrow .who span{display:block;font-size:12px;color:var(--md-on-surface-variant);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
 /* -- settings tab -- */
 .set-row{display:flex;flex-wrap:wrap;gap:14px;align-items:center;padding:12px 0}
@@ -318,6 +386,14 @@ input[type=color]{width:48px;height:40px;padding:3px;border:1px solid var(--md-o
 <input type="password" id="token" placeholder="WEB_TOKEN" autocomplete="current-password" autofocus required>
 <button class="primary" type="submit">Unlock</button>
 <div id="loginerr"></div>
+</form>
+</div>
+
+<div id="gate" class="hide">
+<form onsubmit="return false">
+<h1>Dini <span class="accent">panel</span></h1>
+<p>Link your Discord account to use the panel. You'll only see servers you share with the bot.</p>
+<button class="primary" type="button" id="btn-gate-link">Link Discord</button>
 </form>
 </div>
 
@@ -403,6 +479,21 @@ input[type=color]{width:48px;height:40px;padding:3px;border:1px solid var(--md-o
 <div id="tab-settings" class="tabpanel hide" role="tabpanel" aria-labelledby="tabbtn-settings">
 
 <section class="card">
+<h2>Discord Account</h2>
+<div id="link-box" class="hide">
+<div class="linkrow">
+<img id="link-avatar" class="hide" alt="">
+<div class="who"><b id="link-name">…</b><span id="link-sub"></span></div>
+<button type="button" id="btn-unlink" class="danger">Unlink</button>
+</div>
+</div>
+<div id="link-cta" class="hide">
+<p class="about">Link your Discord account to use the panel. You'll only see servers you share with the bot.</p>
+<button type="button" id="btn-link" class="primary">Link Discord</button>
+</div>
+</section>
+
+<section class="card">
 <h2>Appearance</h2>
 <div class="set-row">
 <span class="set-label">Theme</span>
@@ -437,14 +528,19 @@ input[type=color]{width:48px;height:40px;padding:3px;border:1px solid var(--md-o
 <div id="toast" role="status"></div>
 <script>
 const $=s=>document.querySelector(s);
+const AUTH_REQUIRED=__AUTH_REQUIRED__;
 let TOKEN=localStorage.getItem('dini_token')||localStorage.getItem('dcmusic_token')||'';
-let POLL=null, VOL=50, REPEAT='off', GUILD=localStorage.getItem('dini_guild')||localStorage.getItem('dcmusic_guild')||'';
+let POLL=null, VOL=50, REPEAT='off', GATED=false, GUILD=localStorage.getItem('dini_guild')||localStorage.getItem('dcmusic_guild')||'';
 
 async function api(path, opts={}) {
   const headers=Object.assign({'Content-Type':'application/json'},opts.headers||{});
   if (TOKEN) headers['Authorization']='Bearer '+TOKEN;
   const r=await fetch(path,Object.assign({},opts,{headers}));
-  if (r.status===401) { showLogin('Wrong token — please try again.'); throw new Error('unauthorized'); }
+  if (r.status===401) {
+    const d=await r.json().catch(()=>({}));
+    if (d.error==='link_required') { showGate(); throw new Error('link_required'); }
+    showLogin('Wrong token — please try again.'); throw new Error('unauthorized');
+  }
   const data=await r.json().catch(()=>({}));
   if (!r.ok) throw new Error(data.error||('HTTP '+r.status));
   return data;
@@ -455,6 +551,9 @@ function showLogin(msg) {
   $('#login').classList.remove('hide');
 }
 function hideLogin() { $('#login').classList.add('hide'); }
+
+function showGate() { GATED=true; $('#gate').classList.remove('hide'); }
+function hideGate() { GATED=false; $('#gate').classList.add('hide'); }
 
 function toast(msg) {
   const t=$('#toast'); t.textContent=msg; t.classList.add('show');
@@ -566,7 +665,10 @@ $('#loginform').addEventListener('submit',async e=>{
     await api('/api/state');
     localStorage.setItem('dini_token',TOKEN);
     hideLogin(); boot();
-  } catch (err) { showLogin('Wrong token — please try again.'); }
+  } catch (err) {
+    if (String(err.message)==='link_required') { hideLogin(); return; }  // gate already shown
+    showLogin('Wrong token — please try again.');
+  }
 });
 
 $('#btn-play').addEventListener('click',()=>act('/api/resume'));
@@ -645,12 +747,29 @@ async function loadGuilds() {
     if (GUILD && d.guilds.some(g=>g.id===GUILD)) {
       if (sel.value!==GUILD) sel.value=GUILD;
     } else {
-      // Saved server is gone: default to the active one (sorted first), else first.
+      // Saved server is gone (or not ours to see): default to the active one
+      // (sorted first), else first.
       GUILD=d.guilds.length?d.guilds[0].id:'';
       sel.value=GUILD;
       localStorage.setItem('dini_guild',GUILD);
     }
   } catch (e) {}
+}
+
+async function loadAccount() {
+  try {
+    const d=await api('/api/me');
+    $('#link-box').classList.remove('hide');
+    $('#link-cta').classList.add('hide');
+    const av=$('#link-avatar');
+    if (d.avatar_url) { av.src=d.avatar_url; av.classList.remove('hide'); }
+    else { av.removeAttribute('src'); av.classList.add('hide'); }
+    $('#link-name').textContent=d.global_name||d.username||'Linked account';
+    $('#link-sub').textContent='@'+(d.username||'');
+  } catch (e) {
+    $('#link-box').classList.add('hide');
+    $('#link-cta').classList.remove('hide');
+  }
 }
 
 $('#guild').addEventListener('change',e=>{
@@ -665,7 +784,9 @@ function startPoll() {
 }
 
 async function boot() {
+  loadAccount();
   await loadGuilds();
+  if (GATED) return;  // Discord link required — the gate overlay is showing
   refresh(); loadChannels(); startPoll();
 }
 
@@ -726,7 +847,21 @@ $('#theme-seg').addEventListener('click',e=>{
 buildSwatches();
 syncSettingsUI();
 
-if (TOKEN) { boot(); } else { showLogin(); $('#token').focus(); }
+// ---- Discord account linking ----
+$('#btn-gate-link').addEventListener('click',()=>{ location.href='/auth/discord'; });
+$('#btn-link').addEventListener('click',()=>{ location.href='/auth/discord'; });
+$('#btn-unlink').addEventListener('click',async()=>{
+  if (!confirm('Unlink your Discord account? You will need to link again to use the panel.')) return;
+  try { await fetch('/auth/unlink',{method:'POST'}); } catch (e) {}
+  location.href='/';
+});
+const _linkState=new URLSearchParams(location.search).get('link');
+if (_linkState) {
+  toast(_linkState==='denied'?'Discord authorization was cancelled.':'Discord linking failed — check the bot log.');
+  history.replaceState(null,'','/');
+}
+
+if (!AUTH_REQUIRED) { boot(); } else if (TOKEN) { boot(); } else { showLogin(); $('#token').focus(); }
 </script>
 </body>
 </html>"""
@@ -744,16 +879,37 @@ def _music_cog(request: web.Request):
     return bot.get_cog("Music")
 
 
+def _allowed_guild_ids(request: web.Request) -> "Optional[set[str]]":
+    """Guild ids the linked session may drive.
+
+    ``None`` means the linking gate is off (no store — e.g. smoke tests),
+    so every guild the bot is in is fair game.
+    """
+    sess = request.get("session")
+    if sess is None:
+        return None
+    return {str(g) for g in sess.get("guild_ids", [])}
+
+
+def _guild_ok(request: web.Request, guild: "discord.Guild") -> bool:
+    allowed = _allowed_guild_ids(request)
+    return allowed is None or str(guild.id) in allowed
+
+
 def _resolved_guild(request: web.Request) -> "Optional[discord.Guild]":
-    """The guild the panel drives: one with an active player, else first guild."""
+    """The guild the panel drives: one with an active player, else first guild.
+
+    Restricted to the guilds the linked user shares with the bot.
+    """
     bot = request.config_dict.get("bot")
     cog = _music_cog(request)
     if cog is not None:
         for player in cog._players.values():
-            if player.guild is not None:
+            if player.guild is not None and _guild_ok(request, player.guild):
                 return player.guild
         for guild in bot.guilds:  # type: ignore[union-attr]
-            return guild
+            if _guild_ok(request, guild):
+                return guild
     return None
 
 
@@ -765,6 +921,7 @@ def _guild_from(
     An explicit ``guild_id`` (query parameter for GETs, JSON body for POSTs)
     always wins, so the panel's server picker drives the right guild. When
     it's absent (or the id is stale), fall back to :func:`_resolved_guild`.
+    Guilds the linked user isn't a member of are never returned.
     """
     raw = None
     if body is not None and body.get("guild_id") is not None:
@@ -777,9 +934,12 @@ def _guild_from(
     if bot is None:
         return None
     try:
-        return bot.get_guild(int(raw))
+        guild = bot.get_guild(int(raw))
     except (TypeError, ValueError):
         return None
+    if guild is not None and not _guild_ok(request, guild):
+        return None
+    return guild
 
 
 async def _json_body(request: web.Request) -> dict:
@@ -867,7 +1027,11 @@ def _voice_state(player: MusicPlayer) -> dict:
 # ---------------------------------------------------------------------------
 
 async def index(request: web.Request) -> web.Response:
-    return web.Response(text=HTML_PAGE, content_type="text/html")
+    auth_required = "true" if request.config_dict.get("token") else "false"
+    return web.Response(
+        text=HTML_PAGE.replace("__AUTH_REQUIRED__", auth_required),
+        content_type="text/html",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -875,13 +1039,18 @@ async def index(request: web.Request) -> web.Response:
 # ---------------------------------------------------------------------------
 
 async def guilds(request: web.Request) -> web.Response:
-    """List the guilds the bot is in, for the panel's server picker."""
+    """List the guilds the panel user may drive, for the server picker.
+
+    Only servers where the bot *and* the linked Discord user overlap.
+    """
     bot = request.config_dict.get("bot")
     if bot is None:
         return web.json_response({"guilds": []})
     cog = _music_cog(request)
     out = []
     for g in bot.guilds:
+        if not _guild_ok(request, g):
+            continue
         player = cog._players.get(g.id) if cog is not None else None
         out.append(
             {
@@ -1179,8 +1348,10 @@ async def voice_join(request: web.Request) -> web.Response:
     except (ValueError, TypeError):
         return _json_error("Expected {channel_id: ...}.")
 
-    # Prefer the server the panel picked; fall back to scanning every guild
-    # (channel IDs are globally unique) when no guild_id was sent or it's stale.
+    # Prefer the server the panel picked; fall back to scanning the guilds
+    # the linked user shares with the bot (channel IDs are globally unique)
+    # when no guild_id was sent or it's stale.
+    candidates = [g for g in bot.guilds if _guild_ok(request, g)]
     channel = None
     guild = None
     gid = body.get("guild_id")
@@ -1189,13 +1360,15 @@ async def voice_join(request: web.Request) -> web.Response:
             guild = bot.get_guild(int(gid))
         except (TypeError, ValueError):
             guild = None
+        if guild is not None and not _guild_ok(request, guild):
+            guild = None
     if guild is not None:
         ch = guild.get_channel(channel_id)
         if isinstance(ch, discord.VoiceChannel):
             channel = ch
     if channel is None or guild is None:
         channel, guild = None, None
-        for g in bot.guilds:
+        for g in candidates:
             ch = g.get_channel(channel_id)
             if isinstance(ch, discord.VoiceChannel):
                 channel, guild = ch, g
@@ -1204,7 +1377,7 @@ async def voice_join(request: web.Request) -> web.Response:
         log.warning(
             "Web join: channel %s not found among %d guild(s)",
             channel_id,
-            len(bot.guilds),
+            len(candidates),
         )
         return _json_error(
             "That voice channel doesn't exist (or the bot can't see it).", 404
@@ -1266,6 +1439,139 @@ async def api_notfound(request: web.Request) -> web.Response:
 
 
 # ---------------------------------------------------------------------------
+# Discord OAuth2 account linking
+# ---------------------------------------------------------------------------
+
+def _public_base(request: web.Request) -> str:
+    """Base URL Discord should redirect back to (reverse-proxy aware)."""
+    override = (request.config_dict.get("public_url") or "").strip()
+    if override:
+        return override.rstrip("/")
+    return f"{request.scheme}://{request.host}"
+
+
+async def auth_discord(request: web.Request) -> web.Response:
+    """Kick off the OAuth2 dance: bounce the browser to Discord."""
+    client_id = request.config_dict.get("client_id")
+    store = request.config_dict.get("store")
+    if not client_id or store is None:
+        return _json_error("Discord account linking is not configured on this panel.", 500)
+    state = secrets.token_urlsafe(24)
+    url = URL(OAUTH_AUTHORIZE_URL).update_query(
+        {
+            "client_id": client_id,
+            "redirect_uri": _public_base(request) + "/auth/callback",
+            "response_type": "code",
+            "scope": "identify guilds",
+            "state": state,
+        }
+    )
+    resp = web.HTTPFound(str(url))
+    resp.set_cookie(
+        OAUTH_STATE_COOKIE, state, max_age=600, httponly=True, samesite="lax", path="/"
+    )
+    return resp
+
+
+async def auth_callback(request: web.Request) -> web.Response:
+    """OAuth2 redirect target: swap the code for a session, then back home."""
+    if request.query.get("error"):
+        return web.HTTPFound("/?link=denied")
+    code = request.query.get("code", "")
+    state = request.query.get("state", "")
+    expected = request.cookies.get(OAUTH_STATE_COOKIE, "")
+    client_id = request.config_dict.get("client_id")
+    client_secret = request.config_dict.get("client_secret")
+    store = request.config_dict.get("store")
+    if (
+        not code
+        or not state
+        or not expected
+        or state != expected
+        or not client_id
+        or not client_secret
+        or store is None
+    ):
+        log.warning("Discord OAuth callback rejected (missing/mismatched state, code, or config)")
+        return web.HTTPFound("/?link=error")
+
+    try:
+        async with aiohttp.ClientSession() as http:
+            async with http.post(
+                OAUTH_TOKEN_URL,
+                data={
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "grant_type": "authorization_code",
+                    "code": code,
+                    "redirect_uri": _public_base(request) + "/auth/callback",
+                },
+            ) as r:
+                tok = await r.json(content_type=None)
+            access = (tok or {}).get("access_token")
+            if not access:
+                log.warning("Discord token exchange failed: %s", tok)
+                return web.HTTPFound("/?link=error")
+            hdrs = {"Authorization": f"Bearer {access}"}
+            async with http.get(f"{DISCORD_API}/users/@me", headers=hdrs) as r:
+                user = await r.json(content_type=None)
+            async with http.get(f"{DISCORD_API}/users/@me/guilds", headers=hdrs) as r:
+                user_guilds = await r.json(content_type=None)
+    except Exception as exc:
+        log.warning("Discord OAuth exchange failed: %r", exc)
+        return web.HTTPFound("/?link=error")
+
+    guild_ids = [
+        str(g["id"]) for g in (user_guilds or []) if isinstance(g, dict) and g.get("id")
+    ]
+    sid = store.create(
+        {
+            "id": str(user.get("id", "")),
+            "username": user.get("username", ""),
+            "global_name": user.get("global_name"),
+            "avatar": user.get("avatar"),
+        },
+        guild_ids,
+    )
+    resp = web.HTTPFound("/")
+    resp.set_cookie(
+        SESSION_COOKIE, sid, max_age=SESSION_MAX_AGE, httponly=True, samesite="lax", path="/"
+    )
+    resp.del_cookie(OAUTH_STATE_COOKIE, path="/")
+    return resp
+
+
+async def auth_unlink(request: web.Request) -> web.Response:
+    """Drop the caller's session (the settings card's Unlink button)."""
+    store = request.config_dict.get("store")
+    sid = request.cookies.get(SESSION_COOKIE, "")
+    if store is not None and sid:
+        store.delete(sid)
+    resp = web.json_response({"ok": True})
+    resp.del_cookie(SESSION_COOKIE, path="/")
+    return resp
+
+
+async def api_me(request: web.Request) -> web.Response:
+    """The linked Discord user (session guaranteed by the middleware)."""
+    user = request["session"]["user"]
+    avatar = user.get("avatar")
+    avatar_url = (
+        f"https://cdn.discordapp.com/avatars/{user['id']}/{avatar}.png"
+        if avatar and user.get("id")
+        else None
+    )
+    return web.json_response(
+        {
+            "id": user.get("id"),
+            "username": user.get("username", ""),
+            "global_name": user.get("global_name"),
+            "avatar_url": avatar_url,
+        }
+    )
+
+
+# ---------------------------------------------------------------------------
 # auth middleware
 # ---------------------------------------------------------------------------
 
@@ -1276,6 +1582,19 @@ async def auth_middleware(request: web.Request, handler):
         header = request.headers.get("Authorization", "")
         if header != f"Bearer {token}":
             return web.json_response({"error": "Unauthorized"}, status=401)
+    store = request.config_dict.get("store")
+    if store is not None and request.path.startswith("/api/"):
+        sid = request.cookies.get(SESSION_COOKIE, "")
+        sess = store.get(sid) if sid else None
+        if sess is None:
+            return web.json_response(
+                {
+                    "error": "link_required",
+                    "message": "Link your Discord account to use the panel.",
+                },
+                status=401,
+            )
+        request["session"] = sess
     return await handler(request)
 
 
@@ -1283,14 +1602,33 @@ async def auth_middleware(request: web.Request, handler):
 # app factory
 # ---------------------------------------------------------------------------
 
-def build_app(bot=None, token=None) -> web.Application:
-    """Build the aiohttp app. ``bot`` may be None (page/API still served)."""
+def build_app(
+    bot=None,
+    token=None,
+    client_id=None,
+    client_secret=None,
+    session_path=None,
+) -> web.Application:
+    """Build the aiohttp app. ``bot`` may be None (page/API still served).
+
+    Discord account linking is enforced when ``session_path`` is given (the
+    bot always passes one); without it the linking gate stays off, which
+    keeps headless smoke tests simple.
+    """
     app = web.Application(middlewares=[auth_middleware])
     app["bot"] = bot
     app["token"] = token
+    app["client_id"] = client_id
+    app["client_secret"] = client_secret
+    app["public_url"] = os.getenv("WEB_PUBLIC_URL", "").strip()
+    app["store"] = SessionStore(session_path) if session_path is not None else None
 
     app.router.add_get("/", index)
+    app.router.add_get("/auth/discord", auth_discord)
+    app.router.add_get("/auth/callback", auth_callback)
+    app.router.add_post("/auth/unlink", auth_unlink)
     app.router.add_get("/api/guilds", guilds)
+    app.router.add_get("/api/me", api_me)
     app.router.add_get("/api/state", get_state)
     app.router.add_post("/api/pause", pause)
     app.router.add_post("/api/resume", resume)

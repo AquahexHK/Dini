@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+from pathlib import Path
 
 import discord
 from discord.ext import commands
@@ -16,6 +17,39 @@ except ImportError:  # pragma: no cover
 log = logging.getLogger(__name__)
 
 COGS = ("cogs.music",)
+
+CONFIG_PATH = Path(__file__).resolve().parent / "config.yml"
+
+
+def load_config() -> dict:
+    """Read config.yml next to bot.py. A missing or broken file falls back
+    to defaults (safe behaviour: web auth stays on)."""
+    try:
+        import yaml
+
+        with CONFIG_PATH.open(encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+    except FileNotFoundError:
+        log.warning("%s not found — using defaults", CONFIG_PATH.name)
+        return {}
+    except Exception as exc:
+        log.warning("Could not read %s (%s) — using defaults", CONFIG_PATH.name, exc)
+        return {}
+    if not isinstance(data, dict):
+        log.warning("%s is not a mapping — using defaults", CONFIG_PATH.name)
+        return {}
+    return data
+
+
+def config_bool(cfg: dict, key: str, default: bool = True) -> bool:
+    """Coerce a config.yml value to bool (accepts true/false, yes/no, on/off, 1/0)."""
+    value = cfg.get(key, default)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return default
+
 
 intents: discord.Intents.default() = discord.Intents.default()
 
@@ -56,17 +90,44 @@ class DiniBot(commands.Bot):
             log.warning("aiohttp not installed — web panel disabled (pip install aiohttp)")
             return
 
-        token = os.getenv("WEB_TOKEN", "").strip()
-        if not token:
-            log.warning("WEB_TOKEN not set — refusing to start the web panel (set it in .env)")
-            return
-
-        import web as webmod_app
+        cfg = load_config()
+        auth_enabled = config_bool(cfg, "web_token_auth", True)
 
         host = os.getenv("WEB_HOST", "0.0.0.0")
         port = int(os.getenv("WEB_PORT", "8080"))
 
-        app = webmod_app.build_app(self, token)
+        if auth_enabled:
+            token = os.getenv("WEB_TOKEN", "").strip()
+            if not token:
+                log.warning("WEB_TOKEN not set — refusing to start the web panel (set it in .env)")
+                return
+        else:
+            token = None
+            log.warning(
+                "web_token_auth is off in %s — the panel at http://%s:%d runs WITHOUT token auth "
+                "(Discord account linking still applies)",
+                CONFIG_PATH.name,
+                host,
+                port,
+            )
+
+        client_secret = os.getenv("DISCORD_CLIENT_SECRET", "").strip()
+        if not client_secret:
+            log.warning(
+                "DISCORD_CLIENT_SECRET not set — refusing to start the web panel "
+                "(Discord account linking needs it; see .env.example)"
+            )
+            return
+
+        import web as webmod_app
+
+        app = webmod_app.build_app(
+            self,
+            token,
+            client_id=str(self.user.id),
+            client_secret=client_secret,
+            session_path=webmod_app.SESSIONS_FILE,
+        )
         runner = webmod.AppRunner(app)
         await runner.setup()
         site = webmod.TCPSite(runner, host, port)

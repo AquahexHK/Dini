@@ -1,0 +1,9 @@
+# Dini configuration
+#
+# web_token_auth — whether the web control panel requires token auth.
+#   true  (default): every API call must send "Authorization: Bearer <WEB_TOKEN>"
+#                    (the token from .env), and the panel refuses to start
+#                    unless WEB_TOKEN is set.
+#   false: no authentication at all — anyone who can reach the panel can
+#          control the bot. Only turn this off on a trusted network.
+web_token_auth: true
