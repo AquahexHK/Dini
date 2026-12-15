@@ -1,4 +1,4 @@
-"""Self-contained web control panel for dcmusic.
+"""Self-contained web control panel for Dini.
 
 Serves a single HTML page (vanilla JS, no external assets) plus a JSON API
 that drives the Music cog's players. All API calls require a bearer token.
@@ -30,105 +30,337 @@ HTML_PAGE = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>dcmusic — control panel</title>
+<meta name="theme-color" content="#fef7ff">
+<title>Dini — control panel</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&display=swap" media="print" onload="this.media='all'">
+<script>
+// Material Design 3 theme bootstrap: derives a full M3 color scheme from the
+// saved accent color and applies it before first paint (no flash of wrong
+// colors). Exposed as window.dcmTheme for the settings tab.
+window.dcmTheme=(function(){
+  // Approximate M3 tonal palette: tone -> [HSL lightness, saturation factor].
+  // Calibrated against the M3 baseline purple palette (#6750A4 = tone 40).
+  const TONES=[[10,.182,2.9],[20,.282,1.7],[30,.380,1.26],[40,.478,1],[50,.575,.86],[60,.686,.74],[70,.794,.63],[80,.867,.44],[90,.933,.39],[95,.965,.15],[100,1,0]];
+  const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+  function hsl(h,s,l){return 'hsl('+Math.round(h)+','+(clamp(s,0,1)*100).toFixed(1)+'%,'+(l*100).toFixed(1)+'%)';}
+  function tone(h,s,t){
+    for(let i=0;i<TONES.length;i++){const r=TONES[i];if(r[0]===t)return hsl(h,s*r[2],r[1]);}
+    return hsl(h,s,.5);
+  }
+  function hexToHueSat(hex){
+    const m=/^#?([0-9a-f]{6})$/i.exec(String(hex||'').trim());
+    if(!m)return [256,.35];
+    const n=parseInt(m[1],16),r=(n>>16&255)/255,g=(n>>8&255)/255,b=(n&255)/255;
+    const mx=Math.max(r,g,b),mn=Math.min(r,g,b),d=mx-mn,l=(mx+mn)/2;
+    let h=0,s=0;
+    if(d>0){
+      s=l<.5?d/(mx+mn):d/(2-mx-mn);
+      if(mx===r)h=(g-b)/d+(g<b?6:0);
+      else if(mx===g)h=(b-r)/d+2;
+      else h=(r-g)/d+4;
+      h*=60;
+    }
+    return [h,s];
+  }
+  let accent=localStorage.getItem('dini_accent')||localStorage.getItem('dcmusic_accent')||'#6750A4';
+  let mode=localStorage.getItem('dini_theme')||localStorage.getItem('dcmusic_theme')||'system';
+  function apply(hex,themeMode){
+    if(hex)accent=hex;
+    if(themeMode)mode=themeMode;
+    const el=document.documentElement;
+    const dark=mode==='dark'||(mode!=='light'&&window.matchMedia('(prefers-color-scheme: dark)').matches);
+    el.dataset.theme=dark?'dark':'light';
+    el.style.colorScheme=dark?'dark':'light';
+    const hv=hexToHueSat(accent),h=hv[0],s=clamp(hv[1],.14,.62);
+    const t3=(h+60)%360; // M3 tertiary hue is a +60deg rotation
+    const set=(k,v)=>el.style.setProperty('--md-'+k,v);
+    if(dark){
+      set('primary',tone(h,s,80));set('on-primary',tone(h,s,20));
+      set('primary-container',tone(h,s*.75,30));set('on-primary-container',tone(h,s,90));
+      set('secondary',hsl(h,s*.32,.80));set('on-secondary',hsl(h,s*.30,.16));
+      set('secondary-container',tone(h,s*.5,30));set('on-secondary-container',tone(h,s*.3,90));
+      set('tertiary',tone(t3,s*.6,80));set('tertiary-container',tone(t3,s*.4,30));set('on-tertiary-container',tone(t3,s*.3,90));
+      set('error','#f2b8b5');set('on-error','#601410');set('error-container','#8c1d18');set('on-error-container','#f9dedc');
+      set('surface',hsl(h,clamp(s*.14,.02,.14),.095));set('on-surface',hsl(h,.06,.90));
+      set('surface-variant',hsl(h,clamp(s*.12,.03,.16),.28));set('on-surface-variant',hsl(h,.08,.78));
+      set('surface-container',hsl(h,clamp(s*.12,.02,.14),.135));set('surface-container-high',hsl(h,clamp(s*.12,.02,.14),.175));
+      set('outline',hsl(h,.06,.55));set('outline-variant',hsl(h,.06,.30));
+      set('inverse-surface',hsl(h,clamp(s*.10,.02,.12),.90));set('inverse-on-surface',hsl(h,.05,.18));set('inverse-primary',tone(h,s,40));
+      set('ok','#6dd58c');set('warn','#ffb95e');
+    }else{
+      set('primary',tone(h,s,40));set('on-primary','#ffffff');
+      set('primary-container',tone(h,s*.39,90));set('on-primary-container',tone(h,s,10));
+      set('secondary',hsl(h,s*.32,.42));set('on-secondary','#ffffff');
+      set('secondary-container',tone(h,s*.20,90));set('on-secondary-container',tone(h,s*.4,20));
+      set('tertiary',tone(t3,s*.55,.45));set('tertiary-container',tone(t3,s*.22,90));set('on-tertiary-container',tone(t3,s*.35,15));
+      set('error','#b3261e');set('on-error','#ffffff');set('error-container','#f9dedc');set('on-error-container','#410e0b');
+      set('surface',hsl(h,clamp(s*.14,.02,.14),.985));set('on-surface',hsl(h,.10,.11));
+      set('surface-variant',hsl(h,clamp(s*.18,.03,.20),.90));set('on-surface-variant',hsl(h,.10,.30));
+      set('surface-container',hsl(h,clamp(s*.14,.02,.14),.962));set('surface-container-high',hsl(h,clamp(s*.14,.02,.14),.94));
+      set('outline',hsl(h,.08,.52));set('outline-variant',hsl(h,.10,.80));
+      set('inverse-surface',hsl(h,clamp(s*.08,.02,.10),.20));set('inverse-on-surface',hsl(h,.04,.95));set('inverse-primary',tone(h,s*.55,80));
+      set('ok','#146c2e');set('warn','#8c5000');
+    }
+    const meta=document.querySelector('meta[name=theme-color]');
+    if(meta)meta.setAttribute('content',dark?hsl(h,.08,.095):hsl(h,.08,.985));
+  }
+  // Follow OS theme changes while in "system" mode.
+  try{
+    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change',()=>{
+      if(((localStorage.getItem('dini_theme')||localStorage.getItem('dcmusic_theme'))||'system')==='system')apply(null,null);
+    });
+  }catch(e){}
+  apply(null,null);
+  return {apply:apply};
+})();
+</script>
 <style>
-:root{--bg:#0f1117;--card:#181b25;--line:#262a38;--tx:#e6e8ef;--mut:#8b90a3;--acc:#6c7bff;--acc2:#8f9bff;--ok:#3ecf8e;--warn:#f5a623;--bad:#ff6b6b}
+/* ================= Material Design 3 =================
+   Color roles come from window.dcmTheme (set as inline --md-* vars on
+   <html>); the blocks below are no-JS fallbacks using the M3 baseline
+   purple palette. Components follow M3: pill buttons, 12dp cards,
+   state layers, tonal elevation, Roboto type scale. */
+:root{
+  color-scheme:light;
+  --md-primary:#6750a4;--md-on-primary:#ffffff;
+  --md-primary-container:#eaddff;--md-on-primary-container:#21005d;
+  --md-secondary:#625b71;--md-on-secondary:#ffffff;
+  --md-secondary-container:#e8def8;--md-on-secondary-container:#1d192b;
+  --md-tertiary:#7d5260;--md-tertiary-container:#ffd8e4;--md-on-tertiary-container:#31111d;
+  --md-error:#b3261e;--md-on-error:#ffffff;
+  --md-error-container:#f9dedc;--md-on-error-container:#410e0b;
+  --md-surface:#fef7ff;--md-on-surface:#1d1b20;
+  --md-surface-variant:#cac4d0;--md-on-surface-variant:#49454f;
+  --md-surface-container:#f5eff7;--md-surface-container-high:#ece6f0;
+  --md-outline:#79747e;--md-outline-variant:#cac4d0;
+  --md-inverse-surface:#322f35;--md-inverse-on-surface:#f5eff7;--md-inverse-primary:#d0bcff;
+  --md-ok:#146c2e;--md-warn:#8c5000;
+  --md-e1:0 1px 2px rgba(0,0,0,.30),0 1px 3px 1px rgba(0,0,0,.10);
+  --md-e2:0 1px 2px rgba(0,0,0,.30),0 2px 6px 2px rgba(0,0,0,.15);
+  --md-font:'Roboto',system-ui,-apple-system,'Segoe UI',sans-serif;
+}
+:root[data-theme=dark]{
+  color-scheme:dark;
+  --md-primary:#d0bcff;--md-on-primary:#381e72;
+  --md-primary-container:#4f378b;--md-on-primary-container:#eaddff;
+  --md-secondary:#cbc2db;--md-on-secondary:#332d41;
+  --md-secondary-container:#4a4458;--md-on-secondary-container:#e8def8;
+  --md-tertiary:#efb8c8;--md-tertiary-container:#4d2532;--md-on-tertiary-container:#ffd8e4;
+  --md-error:#f2b8b5;--md-on-error:#601410;
+  --md-error-container:#8c1d18;--md-on-error-container:#f9dedc;
+  --md-surface:#141218;--md-on-surface:#e6e0e9;
+  --md-surface-variant:#49454f;--md-on-surface-variant:#cac4d0;
+  --md-surface-container:#211f26;--md-surface-container-high:#2b2930;
+  --md-outline:#938f99;--md-outline-variant:#49454f;
+  --md-inverse-surface:#e6e0e9;--md-inverse-on-surface:#322f35;--md-inverse-primary:#6750a4;
+  --md-ok:#6dd58c;--md-warn:#ffb95e;
+  --md-e1:0 1px 3px rgba(0,0,0,.5),0 1px 2px rgba(0,0,0,.3);
+  --md-e2:0 2px 6px rgba(0,0,0,.5),0 1px 2px rgba(0,0,0,.3);
+}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
-header{display:flex;align-items:center;gap:12px;padding:14px 20px;border-bottom:1px solid var(--line);background:var(--card)}
-header h1{font-size:17px;margin:0;font-weight:650}
-header h1 span{color:var(--acc)}
-.srv{display:flex;align-items:center;gap:6px;font-size:13px;color:var(--mut)}
-#conn{margin-left:auto;font-size:13px;color:var(--mut)}
-#conn b{color:var(--ok)}#conn.off b{color:var(--bad)}#conn.idle b{color:var(--warn)}
-main{max-width:980px;margin:0 auto;padding:20px;display:grid;gap:18px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px}
-.card h2{margin:0 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:var(--mut)}
-.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
-button{background:#22263a;color:var(--tx);border:1px solid var(--line);border-radius:8px;padding:8px 14px;font:inherit;font-size:14px;cursor:pointer}
-button:hover{border-color:var(--acc)}
-button:disabled{opacity:.4;cursor:not-allowed}
-button.primary{background:var(--acc);border-color:var(--acc);color:#fff}
-button.primary:hover{background:var(--acc2)}
-button.danger{border-color:#5c2e35;color:#ff8b93}
-input,select{background:#11141c;color:var(--tx);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font:inherit;font-size:14px}
-input:focus,select:focus{outline:none;border-color:var(--acc)}
-.now{display:flex;gap:14px;align-items:center;min-height:72px}
-.now img{width:118px;height:66px;object-fit:cover;border-radius:8px;background:#000}
-.now .meta{min-width:0}
-.now .title{font-weight:650;font-size:16px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.now .sub{color:var(--mut);font-size:13px;margin-top:3px}
-.bar{height:5px;background:#0d0f16;border-radius:4px;margin-top:8px;overflow:hidden}
-.bar>i{display:block;height:100%;width:0;background:var(--acc);transition:width 1.8s linear}
-.q{max-height:260px;overflow:auto}
-.q table{width:100%;border-collapse:collapse;font-size:14px}
-.q th{text-align:left;color:var(--mut);font-weight:500;font-size:12px;text-transform:uppercase;letter-spacing:.05em;padding:4px 8px}
-.q td{padding:6px 8px;border-top:1px solid var(--line)}
-.q tr:first-child td{border-top:none}
-.q td.num{color:var(--mut);width:28px}
-.q td.dur{color:var(--mut);width:56px;text-align:right;white-space:nowrap}
-.q td button{padding:3px 8px;font-size:12px}
-.pill{display:inline-block;padding:1px 8px;border-radius:99px;font-size:12px;background:#22263a;border:1px solid var(--line)}
-.pill.on{color:var(--acc2);border-color:var(--acc)}
-.results{display:grid;gap:6px;margin-top:10px}
-.res{display:flex;gap:10px;align-items:center;padding:8px;border:1px solid var(--line);border-radius:8px;background:#141724}
-.res img{width:84px;height:48px;object-fit:cover;border-radius:6px;background:#000}
-.res .meta{flex:1;min-width:0}
-.res .t{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.res .s{color:var(--mut);font-size:12px}
-#toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#22263a;border:1px solid var(--line);border-radius:8px;padding:10px 16px;font-size:14px;opacity:0;pointer-events:none;transition:opacity .25s}
-#toast.show{opacity:1}
-#login{position:fixed;inset:0;background:var(--bg);display:flex;align-items:center;justify-content:center;z-index:10}
-#login form{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:26px;width:320px;display:grid;gap:12px}
-#login h1{margin:0;font-size:17px;text-align:center}
-#login p{margin:0;color:var(--mut);font-size:13px;text-align:center}
+body{margin:0;background:var(--md-surface);color:var(--md-on-surface);font:400 14px/20px var(--md-font);letter-spacing:.2px;min-height:100vh}
+::selection{background:var(--md-primary-container);color:var(--md-on-primary-container)}
+:focus-visible{outline:2px solid var(--md-primary);outline-offset:2px}
+.mut{color:var(--md-on-surface-variant)}
 .hide{display:none!important}
-@media(max-width:640px){.now img{width:88px;height:50px}}
+
+/* -- top app bar -- */
+.appbar{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:12px;min-height:64px;padding:10px 20px;background:var(--md-surface)}
+.appbar h1{margin:0;font-size:22px;line-height:28px;font-weight:400;letter-spacing:0;white-space:nowrap}
+.appbar h1 .accent{color:var(--md-primary);font-weight:500}
+.appbar .spacer{flex:1}
+
+/* -- status chip (assist chip) -- */
+.chip{display:inline-flex;align-items:center;gap:8px;height:32px;padding:0 14px;border:1px solid var(--md-outline-variant);border-radius:8px;font-size:13px;line-height:1;color:var(--md-on-surface-variant);white-space:nowrap}
+.chip .dot{width:8px;height:8px;border-radius:50%;background:var(--md-on-surface-variant);flex:none}
+#conn b{font-weight:500}
+#conn.on .dot{background:var(--md-ok)}#conn.on b{color:var(--md-ok)}
+#conn.off .dot{background:var(--md-error)}#conn.off b{color:var(--md-error)}
+#conn.idle .dot{background:var(--md-warn)}#conn.idle b{color:var(--md-warn)}
+
+/* -- tabs -- */
+.tabs{position:sticky;top:64px;z-index:19;display:flex;padding:0 12px;background:var(--md-surface);border-bottom:1px solid var(--md-outline-variant)}
+.tab{position:relative;flex:1;max-width:280px;display:flex;align-items:center;justify-content:center;gap:8px;height:48px;padding:0 16px;border:0;border-radius:0;background:transparent;color:var(--md-on-surface-variant);font-size:14px;font-weight:500;letter-spacing:.1px;cursor:pointer;transition:background .15s,color .15s}
+.tab svg{width:22px;height:22px;fill:currentColor;flex:none}
+.tab:hover{background:color-mix(in srgb,var(--md-on-surface) 6%,transparent)}
+.tab.active{color:var(--md-primary)}
+.tab::after{content:'';position:absolute;left:20%;right:20%;bottom:0;height:3px;border-radius:3px 3px 0 0;background:var(--md-primary);transform:scaleX(0);transition:transform .25s cubic-bezier(.2,0,0,1)}
+.tab.active::after{transform:scaleX(1)}
+
+/* -- layout & cards -- */
+main{max-width:1000px;margin:0 auto;padding:20px 20px 56px}
+.tabpanel{display:grid;gap:16px}
+.card{background:var(--md-surface-container);border-radius:12px;padding:18px 20px;box-shadow:var(--md-e1)}
+.card h2{margin:0 0 12px;font-size:14px;line-height:20px;font-weight:500;letter-spacing:.1px;color:var(--md-on-surface-variant)}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+
+/* -- buttons (M3: pill, label-large, state layers) -- */
+button{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:40px;padding:0 20px;border:1px solid color-mix(in srgb,var(--md-outline) 35%,transparent);border-radius:999px;background:transparent;color:var(--md-primary);font:500 14px/20px var(--md-font);letter-spacing:.1px;cursor:pointer;white-space:nowrap;transition:background .15s,box-shadow .15s,border-color .15s,color .15s;-webkit-tap-highlight-color:transparent}
+button:hover{background:color-mix(in srgb,var(--md-primary) 8%,transparent)}
+button:active{background:color-mix(in srgb,var(--md-primary) 12%,transparent)}
+button:disabled{opacity:.38;cursor:not-allowed;background:transparent;box-shadow:none}
+button.primary{background:var(--md-primary);border-color:transparent;color:var(--md-on-primary)}
+button.primary:hover{background:color-mix(in srgb,var(--md-primary) 92%,var(--md-on-primary));box-shadow:var(--md-e1)}
+button.primary:active{background:color-mix(in srgb,var(--md-primary) 86%,var(--md-on-primary))}
+button.primary:disabled{background:var(--md-on-surface);color:var(--md-surface-container);opacity:.38}
+button.tonal{background:var(--md-secondary-container);border-color:transparent;color:var(--md-on-secondary-container)}
+button.tonal:hover{background:color-mix(in srgb,var(--md-secondary-container) 90%,var(--md-on-secondary-container));box-shadow:var(--md-e1)}
+button.tonal:active{background:color-mix(in srgb,var(--md-secondary-container) 80%,var(--md-on-secondary-container))}
+button.danger{color:var(--md-error);border-color:color-mix(in srgb,var(--md-error) 35%,transparent)}
+button.danger:hover{background:color-mix(in srgb,var(--md-error) 8%,transparent)}
+button.danger:active{background:color-mix(in srgb,var(--md-error) 12%,transparent)}
+
+/* -- text fields & selects (M3 outlined) -- */
+input:not([type=range]),select{height:40px;padding:0 14px;border:1px solid var(--md-outline);border-radius:8px;background:transparent;color:var(--md-on-surface);font:400 14px/20px var(--md-font);letter-spacing:.2px;transition:border-color .15s,box-shadow .15s}
+input::placeholder{color:var(--md-on-surface-variant);opacity:.9}
+input:not([type=range]):hover,select:hover{border-color:var(--md-on-surface-variant)}
+input:not([type=range]):focus,select:focus{outline:none;border-color:var(--md-primary);box-shadow:inset 0 0 0 1px var(--md-primary)}
+select{cursor:pointer}
+select.on{border-color:var(--md-primary);color:var(--md-primary)}
+input[type=range]{accent-color:var(--md-primary);height:20px;padding:0;border:0;background:transparent;cursor:pointer}
+input[type=color]{width:48px;height:40px;padding:3px;border:1px solid var(--md-outline);border-radius:8px;background:transparent;cursor:pointer}
+
+/* -- now playing -- */
+.now{display:flex;gap:16px;align-items:center;min-height:76px}
+.now img{width:124px;height:70px;object-fit:cover;border-radius:12px;background:var(--md-surface-container-high);flex:none}
+.now .meta{min-width:0;flex:1}
+.now .title{font-size:20px;line-height:26px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.now .sub{color:var(--md-on-surface-variant);font-size:13px;margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bar{height:4px;background:var(--md-surface-variant);border-radius:2px;margin-top:10px;overflow:hidden}
+.bar>i{display:block;height:100%;width:0;background:var(--md-primary);border-radius:2px;transition:width 1.8s linear}
+.ctl-label{margin-left:10px;color:var(--md-on-surface-variant);font-size:13px;font-weight:500}
+.ctl-val{color:var(--md-on-surface-variant);font-size:13px;min-width:40px;font-variant-numeric:tabular-nums}
+.vc-state{color:var(--md-on-surface-variant);font-size:13px}
+
+/* -- queue table (M3 data table) -- */
+.q{max-height:300px;overflow:auto;margin:0 -8px}
+.q table{width:100%;border-collapse:collapse;font-size:14px}
+.q th{text-align:left;color:var(--md-on-surface-variant);font-weight:500;font-size:12px;letter-spacing:.4px;padding:6px 8px;border-bottom:1px solid var(--md-outline-variant);position:sticky;top:0;background:var(--md-surface-container)}
+.q td{padding:8px;border-top:1px solid var(--md-outline-variant);vertical-align:middle}
+.q tbody tr:first-child td{border-top:0}
+.q tbody tr:hover td{background:color-mix(in srgb,var(--md-on-surface) 4%,transparent)}
+.q td:nth-child(2){color:var(--md-on-surface-variant);width:64px;text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+.q td button{height:32px;width:32px;padding:0;border:0;border-radius:999px;color:var(--md-error)}
+.q td button:hover{background:color-mix(in srgb,var(--md-error) 8%,transparent)}
+.q::-webkit-scrollbar{width:8px}
+.q::-webkit-scrollbar-thumb{background:var(--md-outline-variant);border-radius:4px}
+.q::-webkit-scrollbar-thumb:hover{background:var(--md-outline)}
+
+/* -- chips & pills -- */
+.pill{display:inline-flex;align-items:center;height:28px;padding:0 12px;border-radius:8px;background:var(--md-surface-container-high);color:var(--md-on-surface-variant);font-size:13px;font-weight:500}
+.pill.on{background:var(--md-primary-container);color:var(--md-on-primary-container)}
+
+/* -- search results (M3 list items) -- */
+.results{display:grid;gap:4px;margin-top:12px}
+.res{display:flex;gap:12px;align-items:center;padding:8px;border-radius:12px;transition:background .15s}
+.res:hover{background:color-mix(in srgb,var(--md-on-surface) 4%,transparent)}
+.res>div{flex:1;min-width:0}
+.res img{width:84px;height:48px;object-fit:cover;border-radius:8px;background:var(--md-surface-container-high);flex:none}
+.res .rt{font-size:15px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.res .rs{color:var(--md-on-surface-variant);font-size:13px;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.res button{height:36px;padding:0 16px}
+
+/* -- snackbar -- */
+#toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%) translateY(8px);max-width:min(560px,92vw);background:var(--md-inverse-surface);color:var(--md-inverse-on-surface);border-radius:8px;padding:13px 16px;font-size:14px;line-height:20px;opacity:0;pointer-events:none;transition:opacity .2s,transform .2s;box-shadow:var(--md-e2);z-index:50}
+#toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+
+/* -- login (M3 dialog) -- */
+#login{position:fixed;inset:0;background:var(--md-surface);display:flex;align-items:center;justify-content:center;z-index:100;padding:20px}
+#login form{background:var(--md-surface-container);border-radius:28px;padding:28px 24px 24px;width:min(360px,100%);display:grid;gap:14px;box-shadow:var(--md-e2)}
+#login h1{margin:0;font-size:24px;line-height:32px;font-weight:400;text-align:center}
+#login h1 .accent{color:var(--md-primary)}
+#login p{margin:0;color:var(--md-on-surface-variant);font-size:14px;text-align:center}
+#login button{width:100%}
+#loginerr{color:var(--md-error);font-size:12px;line-height:16px;text-align:center}
+#loginerr:empty{display:none}
+
+/* -- settings tab -- */
+.set-row{display:flex;flex-wrap:wrap;gap:14px;align-items:center;padding:12px 0}
+.set-row+.set-row{border-top:1px solid var(--md-outline-variant)}
+.set-label{width:70px;flex:none;font-size:13px;font-weight:500;color:var(--md-on-surface-variant)}
+.seg{display:inline-flex;border:1px solid var(--md-outline);border-radius:999px;overflow:hidden}
+.seg .seg-btn{height:40px;padding:0 18px;border:0;border-radius:0;background:transparent;color:var(--md-on-surface);font:500 14px/20px var(--md-font);cursor:pointer}
+.seg .seg-btn+.seg-btn{border-left:1px solid var(--md-outline)}
+.seg .seg-btn:hover{background:color-mix(in srgb,var(--md-on-surface) 6%,transparent)}
+.seg .seg-btn.sel{background:var(--md-secondary-container);color:var(--md-on-secondary-container)}
+.seg .seg-btn.sel::before{content:'✓';margin-right:6px;font-size:13px}
+.swatches{display:flex;flex-wrap:wrap;gap:12px}
+.swatches button{width:36px;height:36px;min-width:0;padding:0;border:0;border-radius:50%;box-shadow:inset 0 0 0 1px rgba(0,0,0,.12);transition:transform .12s}
+.swatches button:hover{transform:scale(1.1);background:inherit}
+.swatches button.sel{outline:2px solid var(--md-on-surface);outline-offset:3px}
+.mono{font-family:ui-monospace,'Cascadia Mono','Roboto Mono',monospace;font-size:13px;color:var(--md-on-surface-variant)}
+.about{margin:0;color:var(--md-on-surface-variant);font-size:13px;line-height:20px}
+.srv{display:flex;align-items:center;gap:6px;font-size:13px;color:var(--md-on-surface-variant)}
+
+@media(max-width:640px){
+  .appbar{padding:10px 14px}
+  .appbar h1{font-size:18px}
+  main{padding:14px 12px 48px}
+  .card{padding:14px}
+  .now img{width:92px;height:52px}
+  .tab{padding:0 8px}
+  .set-label{width:100%}
+}
+@media(prefers-reduced-motion:reduce){
+  *,*::before,*::after{transition:none!important;animation:none!important}
+}
+
 </style>
 </head>
 <body>
+
 <div id="login" class="hide">
 <form id="loginform">
-<h1>dcmusic <span style="color:var(--acc)">panel</span></h1>
+<h1>Dini <span class="accent">panel</span></h1>
 <p>Enter the panel token to continue.</p>
 <input type="password" id="token" placeholder="WEB_TOKEN" autocomplete="current-password" autofocus required>
 <button class="primary" type="submit">Unlock</button>
-<div id="loginerr" style="color:#ff8b93;font-size:13px;display:none">Invalid token.</div>
+<div id="loginerr"></div>
 </form>
 </div>
 
-<header>
-<h1>dcmusic <span>· control panel</span></h1>
-<div id="conn" class="off">bot: <b id="conntx">offline</b></div>
+<header class="appbar">
+<h1>Dini <span class="accent">· control panel</span></h1>
+<div class="spacer"></div>
+<div id="conn" class="chip off" title="Bot connection status"><span class="dot"></span>bot: <b id="conntx">offline</b></div>
 </header>
 
+<nav class="tabs" role="tablist" aria-label="Panel sections">
+<button class="tab active" type="button" role="tab" id="tabbtn-player" data-tab="player" aria-selected="true" aria-controls="tab-player"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>Player</button>
+<button class="tab" type="button" role="tab" id="tabbtn-settings" data-tab="settings" aria-selected="false" aria-controls="tab-settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.484.484 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32a.49.49 0 0 0-.12-.61l-2.03-1.58zM12 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z"/></svg>Settings</button>
+</nav>
+
 <main>
+
+<div id="tab-player" class="tabpanel" role="tabpanel" aria-labelledby="tabbtn-player">
 
 <section class="card">
 <h2>Now playing</h2>
 <div class="now">
 <img id="thumb" class="hide" alt="">
-<div class="meta" style="flex:1">
+<div class="meta">
 <div class="title" id="ntitle">Nothing playing</div>
 <div class="sub" id="nsub"></div>
 <div class="bar"><i id="nbar"></i></div>
 </div>
 </div>
-<div class="row" style="margin-top:12px">
+<div class="row" style="margin-top:14px">
 <button id="btn-play" class="primary">▶ Resume</button>
-<button id="btn-pause">⏸ Pause</button>
-<button id="btn-skip">⏭ Skip</button>
+<button id="btn-pause" class="tonal">⏸ Pause</button>
+<button id="btn-skip" class="tonal">⏭ Skip</button>
 <button id="btn-stop" class="danger">⏹ Stop</button>
-<span style="margin-left:12px;color:var(--mut);font-size:13px">Volume</span>
-<input type="range" id="vol" min="0" max="100" value="50" style="width:130px">
-<span id="volt" style="color:var(--mut);font-size:13px;width:38px">50%</span>
-<span style="margin-left:12px;color:var(--mut);font-size:13px">Repeat</span>
+<span class="ctl-label">Volume</span>
+<input type="range" id="vol" min="0" max="100" value="50" style="width:140px">
+<span id="volt" class="ctl-val">50%</span>
+<span class="ctl-label">Repeat</span>
 <select id="repeat">
 <option value="off">off</option>
 <option value="track">track</option>
 <option value="queue">queue</option>
 </select>
-<span id="qcount" class="pill"></span>
+<span id="qcount" class="pill">0 in queue</span>
 </div>
 </section>
 
@@ -144,8 +376,13 @@ input:focus,select:focus{outline:none;border-color:var(--acc)}
 
 <section class="card">
 <h2>Queue</h2>
-<div class="q" id="queuebox"><table><tbody><tr><td style="color:var(--mut)">Queue is empty.</td></tr></tbody></table></div>
-<div class="row" style="margin-top:10px">
+<div class="q">
+<table>
+<thead><tr><th>Track</th><th>Length</th><th>Channel</th><th>Added by</th><th></th></tr></thead>
+<tbody id="queuebox"><tr><td colspan="5" class="mut">Queue is empty — search above or drop a URL.</td></tr></tbody>
+</table>
+</div>
+<div class="row" style="margin-top:12px">
 <button id="btn-clearq" class="danger">Clear queue</button>
 </div>
 </section>
@@ -153,21 +390,55 @@ input:focus,select:focus{outline:none;border-color:var(--acc)}
 <section class="card">
 <h2>Voice channel</h2>
 <div class="row">
-<label class="srv" title="Pick which server the panel controls">server<select id="guild" style="max-width:180px"></select></label>
+<label class="srv" title="Pick which server the panel controls">server<select id="guild" style="max-width:190px"></select></label>
 <select id="vchan" style="min-width:220px"></select>
 <button id="btn-join" class="primary">Join</button>
 <button id="btn-leave" class="danger">Leave</button>
-<span id="vc-state" style="color:var(--mut);font-size:13px"></span>
+<span id="vc-state" class="vc-state"></span>
 </div>
 </section>
 
-</main>
-<div id="toast"></div>
 </div>
+
+<div id="tab-settings" class="tabpanel hide" role="tabpanel" aria-labelledby="tabbtn-settings">
+
+<section class="card">
+<h2>Appearance</h2>
+<div class="set-row">
+<span class="set-label">Theme</span>
+<div class="seg" id="theme-seg" role="group" aria-label="Theme">
+<button type="button" class="seg-btn" data-theme-mode="system">System</button>
+<button type="button" class="seg-btn" data-theme-mode="light">Light</button>
+<button type="button" class="seg-btn" data-theme-mode="dark">Dark</button>
+</div>
+</div>
+<div class="set-row">
+<span class="set-label">Accent</span>
+<div class="swatches" id="swatches"></div>
+</div>
+<div class="set-row">
+<span class="set-label">Custom</span>
+<div class="row">
+<input type="color" id="accent-custom" value="#6750a4" title="Pick any accent color">
+<span id="accent-hex" class="mono">#6750A4</span>
+<button type="button" id="accent-reset">Reset to default</button>
+</div>
+</div>
+</section>
+
+<section class="card">
+<h2>About</h2>
+<p class="about">Dini control panel — Material Design 3. Appearance settings are stored in this browser only.</p>
+</section>
+
+</div>
+
+</main>
+<div id="toast" role="status"></div>
 <script>
 const $=s=>document.querySelector(s);
-let TOKEN=localStorage.getItem('dcmusic_token')||'';
-let POLL=null, VOL=50, REPEAT='off', GUILD=localStorage.getItem('dcmusic_guild')||'';
+let TOKEN=localStorage.getItem('dini_token')||localStorage.getItem('dcmusic_token')||'';
+let POLL=null, VOL=50, REPEAT='off', GUILD=localStorage.getItem('dini_guild')||localStorage.getItem('dcmusic_guild')||'';
 
 async function api(path, opts={}) {
   const headers=Object.assign({'Content-Type':'application/json'},opts.headers||{});
@@ -195,9 +466,9 @@ function guildQS(){return GUILD?'?guild_id='+encodeURIComponent(GUILD):'';}
 async function refresh() {
   try {
     const s=await api('/api/state'+guildQS());
-    if (s.connected) { setBadge('on','connected to '+(s.guild||'voice')); document.title='dcmusic — '+(s.guild||'voice'); renderState(s); return; }
-    if (s.bot_online) { document.title='dcmusic — online'; renderIdle(s); return; }
-    document.title='dcmusic — offline';
+    if (s.connected) { setBadge('on','connected to '+(s.guild||'voice')); document.title='Dini — '+(s.guild||'voice'); renderState(s); return; }
+    if (s.bot_online) { document.title='Dini — online'; renderIdle(s); return; }
+    document.title='Dini — offline';
     renderOffline();
   } catch (e) { if (String(e.message).includes('unauthorized')) return; renderOffline(); }
 }
@@ -271,7 +542,7 @@ function renderState(s) {
   $('#vol').value=VOL; $('#volt').textContent=VOL+'%';
   REPEAT=s.repeat||'off';
   const rb=$('#repeat');
-  rb.textContent=REPEAT==='off'?'repeat: off':(REPEAT==='track'?'repeat: track':'repeat: queue');
+  if (rb.value!==REPEAT) rb.value=REPEAT;
   rb.classList.toggle('on',REPEAT!=='off');
 }
 
@@ -293,7 +564,7 @@ $('#loginform').addEventListener('submit',async e=>{
   if (!TOKEN) return;
   try {
     await api('/api/state');
-    localStorage.setItem('dcmusic_token',TOKEN);
+    localStorage.setItem('dini_token',TOKEN);
     hideLogin(); boot();
   } catch (err) { showLogin('Wrong token — please try again.'); }
 });
@@ -307,20 +578,18 @@ $('#btn-stop').addEventListener('click',async()=>{
 });
 $('#vol').addEventListener('input',e=>{$('#volt').textContent=e.target.value+'%';});
 $('#vol').addEventListener('change',e=>act('/api/volume',{volume:+e.target.value}));
-$('#repeat').addEventListener('click',()=>{
-  const next=REPEAT==='off'?'track':(REPEAT==='track'?'queue':'off');
-  act('/api/repeat',{mode:next});
-});
+$('#repeat').addEventListener('change',e=>act('/api/repeat',{mode:e.target.value}));
 $('#btn-search').addEventListener('click',doSearch);
 $('#q').addEventListener('keydown',e=>{if(e.key==='Enter')doSearch();});
 $('#btn-addurl').addEventListener('click',async()=>{
   const u=$('#q').value.trim();
   if (!/^https?:\\/\\//.test(u)) return toast('Enter a YouTube URL or search term');
-  await act('/api/add',{url:u});
+  // Send the selected voice channel so /api/add can auto-join and play.
+  await act('/api/add',{url:u,channel_id:$('#vchan').value||null});
 });
 $('#results').addEventListener('click',async e=>{
   const btn=e.target.closest('button[data-add]'); if(!btn)return;
-  await act('/api/add',{url:btn.dataset.add});
+  await act('/api/add',{url:btn.dataset.add,channel_id:$('#vchan').value||null});
   btn.disabled=true; btn.textContent='added ✓';
 });
 $('#btn-clearq').addEventListener('click',async()=>{
@@ -340,7 +609,7 @@ async function doSearch() {
   const box=$('#results');
   box.innerHTML='<div class="mut">Searching…</div>';
   try {
-    const d=await api('/api/search',{q:qv});
+    const d=await api('/api/search',{method:'POST',body:JSON.stringify({q:qv})});
     if (!d.results.length) { box.innerHTML='<div class="mut">No results.</div>'; return; }
     box.innerHTML=d.results.map((r,i)=>
       '<div class="res"><div><div class="rt">'+esc(r.title)+'</div>'+
@@ -379,14 +648,14 @@ async function loadGuilds() {
       // Saved server is gone: default to the active one (sorted first), else first.
       GUILD=d.guilds.length?d.guilds[0].id:'';
       sel.value=GUILD;
-      localStorage.setItem('dcmusic_guild',GUILD);
+      localStorage.setItem('dini_guild',GUILD);
     }
   } catch (e) {}
 }
 
 $('#guild').addEventListener('change',e=>{
   GUILD=e.target.value;
-  localStorage.setItem('dcmusic_guild',GUILD);
+  localStorage.setItem('dini_guild',GUILD);
   refresh(); loadChannels();
 });
 
@@ -399,6 +668,63 @@ async function boot() {
   await loadGuilds();
   refresh(); loadChannels(); startPoll();
 }
+
+// ---- tabs ----
+function showTab(name) {
+  $('#tab-player').classList.toggle('hide', name!=='player');
+  $('#tab-settings').classList.toggle('hide', name!=='settings');
+  document.querySelectorAll('.tab').forEach(b=>{
+    const on=b.dataset.tab===name;
+    b.classList.toggle('active',on);
+    b.setAttribute('aria-selected',on?'true':'false');
+  });
+}
+document.querySelectorAll('.tab').forEach(b=>b.addEventListener('click',()=>showTab(b.dataset.tab)));
+
+// ---- settings: theme & accent (Material You style) ----
+const PRESETS=[
+  ['M3 Purple','#6750A4'],['Indigo','#6C7BFF'],['Blue','#4285F4'],['Cyan','#00ACC1'],
+  ['Teal','#00897B'],['Green','#2E7D32'],['Orange','#EF6C00'],['Pink','#D81B60'],
+];
+const DEFAULT_ACCENT='#6750A4';
+let ACCENT=localStorage.getItem('dini_accent')||localStorage.getItem('dcmusic_accent')||DEFAULT_ACCENT;
+let THEME_MODE=localStorage.getItem('dini_theme')||localStorage.getItem('dcmusic_theme')||'system';
+
+function buildSwatches() {
+  $('#swatches').innerHTML=PRESETS.map(p=>
+    '<button type="button" data-hex="'+p[1]+'" title="'+p[0]+'" aria-label="Accent: '+p[0]+'" style="background:'+p[1]+'"></button>'
+  ).join('');
+}
+function syncSettingsUI() {
+  document.querySelectorAll('#swatches button').forEach(b=>
+    b.classList.toggle('sel',b.dataset.hex.toUpperCase()===ACCENT.toUpperCase()));
+  document.querySelectorAll('#theme-seg .seg-btn').forEach(b=>
+    b.classList.toggle('sel',b.dataset.themeMode===THEME_MODE));
+  $('#accent-custom').value=ACCENT;
+  $('#accent-hex').textContent=ACCENT.toUpperCase();
+}
+function setAccent(hex) {
+  ACCENT=hex;
+  localStorage.setItem('dini_accent',hex);
+  window.dcmTheme.apply(ACCENT,THEME_MODE);
+  syncSettingsUI();
+}
+function setThemeMode(m) {
+  THEME_MODE=m;
+  localStorage.setItem('dini_theme',m);
+  window.dcmTheme.apply(ACCENT,THEME_MODE);
+  syncSettingsUI();
+}
+$('#swatches').addEventListener('click',e=>{
+  const b=e.target.closest('button[data-hex]'); if(b) setAccent(b.dataset.hex);
+});
+$('#accent-custom').addEventListener('input',e=>setAccent(e.target.value));
+$('#accent-reset').addEventListener('click',()=>setAccent(DEFAULT_ACCENT));
+$('#theme-seg').addEventListener('click',e=>{
+  const b=e.target.closest('[data-theme-mode]'); if(b) setThemeMode(b.dataset.themeMode);
+});
+buildSwatches();
+syncSettingsUI();
 
 if (TOKEN) { boot(); } else { showLogin(); $('#token').focus(); }
 </script>
@@ -463,6 +789,22 @@ async def _json_body(request: web.Request) -> dict:
     except Exception:
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def _missing_voice_perms(
+    channel: discord.VoiceChannel, guild: discord.Guild
+) -> list[str]:
+    """Voice permissions the bot would be missing in ``channel``."""
+    perms = channel.permissions_for(guild.me)
+    return [
+        name
+        for name, ok in (
+            ("View Channel", perms.view_channel),
+            ("Connect", perms.connect),
+            ("Speak", perms.speak),
+        )
+        if not ok
+    ]
 
 
 def _track_json(track: Track) -> dict:
@@ -700,6 +1042,13 @@ async def search(request: web.Request) -> web.Response:
 
 
 async def add(request: web.Request) -> web.Response:
+    """Queue a track — and auto-join voice so it actually starts playing.
+
+    Accepts an optional ``channel_id`` (the panel's selected voice channel):
+    when the bot isn't connected yet it joins that channel and starts
+    playback, falling back to the last channel this player was in. Only if
+    there's no channel to join at all does the track wait in the queue.
+    """
     bot = request.config_dict.get("bot")
     cog = _music_cog(request)
     if bot is None or cog is None:
@@ -712,15 +1061,51 @@ async def add(request: web.Request) -> web.Response:
     if guild is None:
         return _json_error("No server found for the bot.", 409)
     loop = asyncio.get_running_loop()
+
+    player = cog._players.get(guild.id)
+    connected = bool(player and player.voice and player.voice.is_connected())
+
+    # Not in voice yet? Work out *where* to join before the slow URL
+    # resolve, so a bad channel or missing permission fails fast.
+    target: Optional[discord.VoiceChannel] = None
+    if not connected:
+        if body.get("channel_id") is not None:
+            try:
+                cid = int(body.get("channel_id"))
+            except (TypeError, ValueError):
+                cid = -1
+            target = guild.get_channel(cid)
+            if not isinstance(target, discord.VoiceChannel):
+                return _json_error(
+                    "That voice channel doesn't exist (or the bot can't see it).",
+                    404,
+                )
+            missing = _missing_voice_perms(target, guild)
+            if missing:
+                log.warning(
+                    "Web add: bot missing %s in #%s",
+                    ", ".join(missing),
+                    target.name,
+                )
+                return _json_error(
+                    f"The bot is missing {' and '.join(missing)} permission in "
+                    f"**#{target.name}**. Grant them to the bot's role and try again.",
+                    403,
+                )
+        elif (
+            player is not None
+            and isinstance(player.voice_channel, discord.VoiceChannel)
+            and player.voice_channel in guild.voice_channels
+        ):
+            # No explicit pick: rejoin the last channel this player used.
+            target = player.voice_channel
+
     try:
         info = await loop.run_in_executor(None, resolve_stream, url)
     except Exception as exc:
         log.warning("Web add failed: %r", exc)
         return _json_error("Could not resolve that URL.", 502)
 
-    # Queueing works even when not in voice yet — the track starts as soon
-    # as the bot joins a channel (see voice_join's auto-play).
-    player = cog._players.get(guild.id)
     if player is None:
         player = MusicPlayer(bot, guild)
         cog._players[guild.id] = player
@@ -734,12 +1119,35 @@ async def add(request: web.Request) -> web.Response:
         channel=info.get("channel") or info.get("uploader"),
     )
     player.enqueue(track)
+
     voice = player.voice
-    connected = bool(voice and voice.is_connected())
-    if connected and not (voice.is_playing() or voice.is_paused()):
+    if voice and voice.is_connected():
+        # Already in voice: just queue it (and kick off if idle).
+        if not (voice.is_playing() or voice.is_paused()):
+            await player.play_next()
+        return web.json_response({"toast": f"➕ Added **{track.title}** to the queue"})
+
+    if target is not None:
+        try:
+            await player.connect(target)
+        except discord.ClientException as exc:
+            log.warning("Web add: connect to #%s failed: %r", target.name, exc)
+            return _json_error(
+                f"Added **{track.title}** to the queue, but couldn't connect to "
+                f"**#{target.name}**: {exc}",
+                500,
+            )
         await player.play_next()
-    suffix = "" if connected else " — it will start when you Join a voice channel"
-    return web.json_response({"toast": f"➕ Added **{track.title}** to the queue{suffix}"})
+        return web.json_response(
+            {"toast": f"▶ Added **{track.title}** — playing in **#{target.name}**"}
+        )
+
+    return web.json_response({
+        "toast": (
+            f"➕ Added **{track.title}** to the queue"
+            " — it will start when you Join a voice channel"
+        )
+    })
 
 
 # ---------------------------------------------------------------------------
@@ -804,16 +1212,7 @@ async def voice_join(request: web.Request) -> web.Response:
 
     # Pre-flight permission check so the panel can name exactly what's
     # missing instead of failing with a generic connect error.
-    perms = channel.permissions_for(guild.me)
-    missing = [
-        name
-        for name, ok in (
-            ("View Channel", perms.view_channel),
-            ("Connect", perms.connect),
-            ("Speak", perms.speak),
-        )
-        if not ok
-    ]
+    missing = _missing_voice_perms(channel, guild)
     if missing:
         log.warning(
             "Web join: bot missing %s in #%s", ", ".join(missing), channel.name

@@ -120,6 +120,9 @@ class MusicPlayer:
         self.repeat = RepeatMode.OFF
         self.volume = 0.5  # 0.0 - 1.0
         self.voice: discord.VoiceClient | None = None
+        # Last channel this player connected to, so "Add" can auto-rejoin
+        # without the user having to pick it again.
+        self.voice_channel: discord.VoiceChannel | None = None
         self.text_channel: discord.TextChannel | None = None
         self._stopping = False
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -134,6 +137,7 @@ class MusicPlayer:
             await self.voice.move_to(channel)
         else:
             self.voice = await channel.connect(self_deaf=True)
+        self.voice_channel = channel
         self._loop = asyncio.get_running_loop()
         return self.voice
 

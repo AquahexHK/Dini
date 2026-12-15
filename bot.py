@@ -20,7 +20,7 @@ COGS = ("cogs.music",)
 intents: discord.Intents.default() = discord.Intents.default()
 
 
-class DCMusicBot(commands.Bot):
+class DiniBot(commands.Bot):
     def __init__(self) -> None:
         super().__init__(
             command_prefix=commands.when_mentioned,
@@ -95,7 +95,7 @@ def main() -> None:
     if not token:
         raise SystemExit("DISCORD_TOKEN is not set. Copy .env.example to .env and fill it in.")
 
-    bot = DCMusicBot()
+    bot = DiniBot()
 
     @bot.event
     async def on_ready() -> None:
