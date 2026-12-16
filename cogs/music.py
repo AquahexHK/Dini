@@ -24,7 +24,10 @@ from player import (
 
 log = logging.getLogger(__name__)
 
-MAX_RESULTS = 5
+# How many results /search (and /play's text fallback) offers. Discord caps
+# a select menu at 25 options, which is also a comfortable embed size — and
+# the same cap the web panel uses (web.WEB_SEARCH_LIMIT).
+MAX_RESULTS = 25
 
 
 def fmt_duration(seconds: int | None) -> str:
@@ -36,7 +39,13 @@ def fmt_duration(seconds: int | None) -> str:
 
 
 class ResultPicker(discord.ui.View):
-    """Button row for /search previews. Numbered buttons enqueue the pick."""
+    """Selection menu for /search previews.
+
+    One dropdown with an option per result — Discord allows up to 25 select
+    options (the same cap as MAX_RESULTS), which numbered buttons could never
+    scale to (25 buttons would also exhaust the 25-component-per-message
+    budget). Each option shows the title plus channel and duration.
+    """
 
     def __init__(
         self,
@@ -51,41 +60,56 @@ class ResultPicker(discord.ui.View):
         self.requester = requester
         self.guild = guild
         self.message: Optional[discord.Message] = None
-        for i, result in enumerate(results, start=1):
-            button = discord.ui.Button(
-                label=str(i),
-                style=discord.ButtonStyle.primary,
-            )
-            button.callback = self._make_callback(i - 1)
-            self.add_item(button)
-
-    def _make_callback(self, index: int):
-        async def callback(interaction: discord.Interaction) -> None:
-            if interaction.user.id != self.requester.id:
-                await interaction.response.send_message(
-                    "❌ Only the user who ran `/search` can pick a result.",
-                    ephemeral=True,
+        options = []
+        # Discord allows at most 25 select options; ignore anything past that
+        # instead of building a payload it would reject.
+        for i, r in enumerate(results[:25]):
+            title = r.title or "Unknown"
+            if len(title) > 100:
+                title = title[:99] + "…"
+            options.append(
+                discord.SelectOption(
+                    label=title,
+                    description=self._option_desc(r)[:100],
+                    value=str(i),
                 )
-                return
-            result = self.results[index]
-            track = Track(
-                title=result.title,
-                url=result.url,
-                duration=result.duration,
-                requester=interaction.user,
-                thumbnail=result.thumbnail,
-                channel=result.channel,
             )
-            player, error = await self.cog.ensure_player(interaction)
-            if player is None:
-                await interaction.response.send_message(error, ephemeral=True)
-                return
-            await interaction.response.send_message(
-                f"➕ Added **{track.title}** to the queue.", ephemeral=True
-            )
-            await self.cog._start_playback(player, track)
+        select = discord.ui.Select(
+            placeholder="🎵 Pick a result…", options=options, min_values=1, max_values=1
+        )
+        select.callback = self._on_select
+        self.add_item(select)
 
-        return callback
+    @staticmethod
+    def _option_desc(result: SearchResult) -> str:
+        parts = [p for p in (result.channel, result.duration_str()) if p]
+        return " · ".join(parts)
+
+    async def _on_select(self, interaction: discord.Interaction) -> None:
+        if interaction.user is None or interaction.user.id != self.requester.id:
+            await interaction.response.send_message(
+                "❌ Only the user who ran `/search` can pick a result.",
+                ephemeral=True,
+            )
+            return
+        index = int(interaction.data["values"][0])
+        result = self.results[index]
+        track = Track(
+            title=result.title,
+            url=result.url,
+            duration=result.duration,
+            requester=interaction.user,
+            thumbnail=result.thumbnail,
+            channel=result.channel,
+        )
+        player, error = await self.cog.ensure_player(interaction)
+        if player is None:
+            await interaction.response.send_message(error, ephemeral=True)
+            return
+        await interaction.response.send_message(
+            f"➕ Added **{track.title}** to the queue.", ephemeral=True
+        )
+        await self.cog._start_playback(player, track)
 
     async def on_timeout(self) -> None:
         if self.message:
@@ -106,6 +130,22 @@ class Music(commands.Cog):
 
     def _player(self, guild: discord.Guild) -> MusicPlayer | None:
         return self._players.get(guild.id)
+
+    def _search_embed(self, results: list[SearchResult]) -> discord.Embed:
+        """Numbered list of results; titles are clamped so 25 lines stay
+        well inside Discord's 4096-char embed description limit."""
+        lines = []
+        for i, r in enumerate(results, start=1):
+            title = r.title if len(r.title) <= 70 else r.title[:69] + "…"
+            lines.append(f"`{i}.` [{title}]({r.url}) · {r.duration_str()}")
+        return discord.Embed(
+            title="🔍 Search results",
+            description=(
+                "\n".join(lines)
+                + "\n\n*Pick a result from the menu below. "
+                "This message expires in 60 seconds.*"
+            ),
+        )
 
     async def ensure_player(
         self, interaction: discord.Interaction
@@ -249,20 +289,11 @@ class Music(commands.Cog):
                 )
             else:
                 view = ResultPicker(self, results, interaction.user, interaction.guild)
-                lines = "\n".join(
-                    f"`{i}.` [{r.title}]({r.url}) · {r.duration_str()}"
-                    for i, r in enumerate(results, start=1)
+                msg = await interaction.followup.send(
+                    embed=self._search_embed(results), view=view
                 )
-                embed = discord.Embed(
-                    title="🔍 Search results",
-                    description=(
-                        f"{lines}\n\n*Pick a result by clicking its number. "
-                        "This message expires in 60 seconds.*"
-                    ),
-                )
-                msg = await interaction.followup.send(embed=embed, view=view)
                 view.message = msg
-                return  # selection happens via the button
+                return  # selection happens via the menu
 
         await self._start_playback(player, track)
         if was_empty:
@@ -299,19 +330,10 @@ class Music(commands.Cog):
             return
 
         assert interaction.user is not None
-        lines = "\n".join(
-            f"`{i}.` [{r.title}]({r.url}) · {r.duration_str()}"
-            for i, r in enumerate(results, start=1)
-        )
-        embed = discord.Embed(
-            title="🔍 Search results",
-            description=(
-                f"{lines}\n\n*Pick a result by clicking its number. "
-                "This message expires in 60 seconds.*"
-            ),
-        )
         view = ResultPicker(self, results, interaction.user, interaction.guild)
-        msg = await interaction.followup.send(embed=embed, view=view)
+        msg = await interaction.followup.send(
+            embed=self._search_embed(results), view=view
+        )
         view.message = msg
 
     # -- /queue --

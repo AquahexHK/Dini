@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from collections import deque
 from dataclasses import dataclass
 from enum import Enum
@@ -90,6 +91,31 @@ def is_playlist_url(url: str) -> bool:
     return not (qs.get("v") or "watch" in parts.path)
 
 
+def _pick_thumbnail(entry: dict) -> "str | None":
+    """Thumbnail URL from a (possibly flat-extracted) yt-dlp entry.
+
+    Flat search/playlist entries usually lack the top-level ``thumbnail``
+    key — the images live in the ``thumbnails`` list instead. Prefer a
+    mid-size variant (>=320px wide): sharp enough for the panel, cheap to
+    load, without the multi-MB maxres frames.
+    """
+    thumb = entry.get("thumbnail")
+    if thumb:
+        return thumb
+    candidates = [
+        t
+        for t in entry.get("thumbnails") or []
+        if isinstance(t, dict) and t.get("url")
+    ]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda t: t.get("width") or 0)
+    for t in candidates:
+        if (t.get("width") or 0) >= 320:
+            return t["url"]
+    return candidates[0]["url"]
+
+
 def fetch_playlist(url: str) -> tuple[str, list[SearchResult]]:
     """Expand a playlist URL into (playlist title, entries).
 
@@ -114,7 +140,7 @@ def fetch_playlist(url: str) -> tuple[str, list[SearchResult]]:
                 url=eurl,
                 duration=e.get("duration"),
                 channel=e.get("channel") or e.get("uploader"),
-                thumbnail=e.get("thumbnail"),
+                thumbnail=_pick_thumbnail(e),
             )
         )
     return title, entries
@@ -155,7 +181,7 @@ def search_youtube(query: str, limit: int = 5) -> list[SearchResult]:
             url=e.get("webpage_url") or e.get("url") or "",
             duration=e.get("duration"),
             channel=e.get("channel") or e.get("uploader"),
-            thumbnail=e.get("thumbnail"),
+            thumbnail=_pick_thumbnail(e),
         ))
     return [r for r in results if r.url]
 
@@ -180,6 +206,15 @@ class MusicPlayer:
         self._source: object = None  # active PCMVolumeTransformer
         self._prefetched: dict[str, dict] = {}  # track url -> resolved info dict
         self._prefetch_task: asyncio.Task | None = None
+        # Playback position tracking (powers the web panel's seek bar).
+        self._play_started: float | None = None  # monotonic time source began
+        self._seek_base: float = 0.0  # track offset where playback began
+        self._paused_at: float | None = None  # frozen position while paused
+        self._play_gen: int = 0  # bumped per source start; stale after-cb is dropped
+        self._last_info: dict | None = None  # resolved info for current track
+        self._last_info_for: str | None = None  # url _last_info was resolved for
+        # Recently played tracks (powers "previous"). Bounded, newest last.
+        self._history: deque[Track] = deque(maxlen=50)
 
     # -- connection --
 
@@ -204,7 +239,9 @@ class MusicPlayer:
         self.voice = None
         self.current = None
         self._source = None
+        self._reset_position()
         self.queue.clear()
+        self._history.clear()
         self._stopping = False
 
     def _cancel_prefetch(self) -> None:
@@ -254,6 +291,26 @@ class MusicPlayer:
             or self.queue
         )
 
+    @property
+    def position(self) -> float | None:
+        """Seconds into the current track, or None if nothing is playing."""
+        if self.current is None or self._play_started is None:
+            return None
+        if self._paused_at is not None:
+            return self._paused_at  # clock frozen while paused
+        return self._seek_base + (time.monotonic() - self._play_started)
+
+    def _reset_position(self) -> None:
+        self._play_started = None
+        self._paused_at = None
+        self._seek_base = 0.0
+        self._last_info = None
+        self._last_info_for = None
+
+    def _next_gen(self) -> int:
+        self._play_gen += 1
+        return self._play_gen
+
     # -- prefetch --
 
     def _start_prefetch(self) -> None:
@@ -289,9 +346,13 @@ class MusicPlayer:
 
     # -- playback --
 
-    def _build_source(self, stream_url: str):
+    def _build_source(self, stream_url: str, start: float | None = None):
+        before = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+        if start:
+            # Input seek (-ss before -i): ffmpeg jumps straight to `start`.
+            before = f"-ss {start:.2f} " + before
         opts = {
-            "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
+            "before_options": before,
             "options": "-vn",
         }
         raw = discord.FFmpegPCMAudio(stream_url, **opts)
@@ -309,6 +370,7 @@ class MusicPlayer:
             if track is None:
                 self.current = None
                 self._source = None
+                self._reset_position()
                 return
             info = self._take_prefetch(track)
             if info is None:
@@ -320,9 +382,21 @@ class MusicPlayer:
                         f"⚠️ Couldn't load **{track.title}** — skipping."
                     )
                     continue  # try the next track
+            # Remember what we're leaving for prev(). Skip when the same
+            # track loops (repeat track/queue) so history stays meaningful.
+            old = self.current
+            if old is not None and old.url != track.url:
+                if not self._history or self._history[-1].url != old.url:
+                    self._history.append(old)
             self.current = track
+            self._last_info = info
+            self._last_info_for = track.url  # keep for seek()
             source = self._build_source(info["url"])
-            self.voice.play(source, after=self._make_after(track))
+            gen = self._next_gen()
+            self.voice.play(source, after=self._make_after(track, gen))
+            self._seek_base = 0.0
+            self._play_started = time.monotonic()
+            self._paused_at = None
             self._start_prefetch()  # warm up the next track for instant skips
             return
 
@@ -330,17 +404,21 @@ class MusicPlayer:
         loop = self._loop or asyncio.get_running_loop()
         return await loop.run_in_executor(None, resolve_stream, url)
 
-    def _make_after(self, track: Track):
+    def _make_after(self, track: Track, gen: int):
         def after(error):
             if error:
                 log.warning("Playback error on %r: %r", track.title, error)
             loop = self._loop
             if loop:
-                loop.call_soon_threadsafe(self._on_track_end, track, error)
+                loop.call_soon_threadsafe(self._on_track_end, track, error, gen)
         return after
 
-    def _on_track_end(self, track: Track, error) -> None:
+    def _on_track_end(self, track: Track, error, gen: int) -> None:
         if self._stopping:
+            return
+        if gen != self._play_gen:
+            # Stale player — e.g. stopped by seek(), which already started
+            # the replacement source. Don't advance the queue.
             return
         if self.repeat == RepeatMode.TRACK:
             self.queue.appendleft(track)
@@ -366,6 +444,8 @@ class MusicPlayer:
             self.voice.stop()  # after-callback sees _stopping and no-ops
         self.current = None
         self._source = None
+        self._reset_position()
+        self._history.clear()
         self._stopping = False
         return cleared
 
@@ -378,8 +458,51 @@ class MusicPlayer:
             asyncio.create_task(self.play_next())
         return prev
 
+    def can_prev(self) -> bool:
+        """True when there's a track to go back to."""
+        return bool(self._history)
+
+    async def prev(self) -> Track | None:
+        """Go back to the last track that was playing. Returns it, or None.
+
+        The current track is pushed back to the front of the queue so it
+        isn't lost. Resolving the previous stream works like play_next():
+        prefetch cache first, then a fresh resolve.
+        """
+        if not self._history or not (self.voice and self.voice.is_connected()):
+            return None
+        track = self._history.pop()
+        if self.current is not None:
+            self.queue.appendleft(self.current)  # don't lose what's playing
+        info = self._take_prefetch(track)
+        if info is None:
+            try:
+                info = await self._run_resolve(track.url)
+            except Exception as exc:
+                log.error("Failed to resolve previous track %s: %r", track.url, exc)
+                self._history.append(track)  # keep it available for another try
+                return None
+        # Bump the generation before stopping so the running source's
+        # after-callback doesn't advance the queue on our behalf.
+        gen = self._next_gen()
+        if self.voice.is_playing() or self.voice.is_paused():
+            self.voice.stop()
+        self.voice.play(
+            self._build_source(info["url"]),
+            after=self._make_after(track, gen),
+        )
+        self.current = track
+        self._last_info = info
+        self._last_info_for = track.url
+        self._seek_base = 0.0
+        self._play_started = time.monotonic()
+        self._paused_at = None
+        self._start_prefetch()
+        return track
+
     def pause(self) -> bool:
         if self.voice and self.voice.is_playing():
+            self._paused_at = self.position  # freeze the clock where it is
             self.voice.pause()
             return True
         return False
@@ -387,8 +510,48 @@ class MusicPlayer:
     def resume(self) -> bool:
         if self.voice and self.voice.is_paused():
             self.voice.resume()
+            if self._paused_at is not None:
+                # Continue the clock from where it froze.
+                self._seek_base = self._paused_at
+                self._play_started = time.monotonic()
+                self._paused_at = None
             return True
         return False
+
+    async def seek(self, seconds: float) -> bool:
+        """Restart the current track from ``seconds`` into it.
+
+        Returns False when there is nothing seekable (no current track, no
+        voice connection, or a live stream). The target is clamped to
+        [0, duration - 1s] so seeking never lands on the very last second.
+        """
+        track = self.current
+        if track is None or not (self.voice and self.voice.is_connected()):
+            return False
+        if not track.duration:
+            return False  # live streams have no position to jump to
+        try:
+            target = max(0.0, min(float(seconds), float(track.duration) - 1.0))
+        except (TypeError, ValueError):
+            return False
+        # Reuse the already-resolved stream when it's for this same track.
+        info = self._last_info
+        if info is None or self._last_info_for != track.url:
+            info = await self._run_resolve(track.url)
+        # Bump the generation *before* stopping: the running player's
+        # after-callback fires with the old gen and is dropped, so the
+        # queue does not advance on our behalf.
+        gen = self._next_gen()
+        if self.voice.is_playing() or self.voice.is_paused():
+            self.voice.stop()
+        self.voice.play(
+            self._build_source(info["url"], start=target),
+            after=self._make_after(track, gen),
+        )
+        self._seek_base = target
+        self._play_started = time.monotonic()
+        self._paused_at = None
+        return True
 
     def set_volume(self, level: int) -> None:
         self.volume = max(0, min(100, level)) / 100
